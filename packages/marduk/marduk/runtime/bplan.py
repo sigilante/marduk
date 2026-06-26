@@ -15,14 +15,15 @@ plus a few near-pure diagnostics:
   Trunc{,8,16,32,64}, Bits, Bytes)
 * Value introspection (Type, IsPin, IsLaw, IsApp, IsNat, Nat, Arity,
   Name, Body, Unpin, Hd, Sz)
-* Small-case dispatchers (Case2..Case16)
+* Row / array ops (Ix, Ix0..Ix7, Up, UpUniq, Slice, Weld, Rep, Row)
+* Small-case dispatchers (Case0..Case16)
 * Sequencing / strict apply (Seq, Seq2, Seq3, Sap, Sap2, Force)
 * Diagnostics (Trace, Nil)
 
-Effects (Throw, Save, Load, Read, Write, Try, Up, DeepSeq, Equal),
-collection ops (Row, Rep, Slice, Weld, Ix*), and the variadic Case op
-are not implemented yet — calling them raises ``NotImplementedError``
-with the op name + string-nat encoding for diagnosis.
+Effects (Throw, Save, Load, Read, Write, Try, DeepSeq), byte-array ops
+(Load16/32/64, Store16/32/64, Copy, Splice, Erase, etc.), and the
+variadic Case op are not implemented yet — calling them raises
+``NotImplementedError`` with the op name + string-nat encoding.
 
 Adding an op: register it with ``@op("Name", arity)`` and write a small
 function that takes the args list (length matches ``arity``) and returns
@@ -573,5 +574,148 @@ def _make_small_case(n: int):
     return _case
 
 
+# Case0 = id; Case1 = seq (force x, return else).
+OPS["Case0"] = (1, lambda args: args[0])
+OPS["Case1"] = (2, lambda args: (E(args[0]), args[1])[1])
+
 for _n in range(2, 17):
     OPS[f"Case{_n}"] = (_n + 1, _make_small_case(_n))
+
+
+# ---------------------------------------------------------------------------
+# Row / array ops  (Plan.hs: planIx, planUp, planSlice, planWeld, planRep,
+#                             planRow, ix0, ix1)
+#
+# Marduk represents the Haskell ``A f xs`` (App with head f and args-vector
+# xs) as a left-associated binary App chain.  ``val.spine`` flattens it to
+# ``[head, xs[0], xs[1], ...]``, so Haskell's ``xs!i`` = ``spine[i+1]``.
+# ---------------------------------------------------------------------------
+
+def _spine_args(v: Val) -> list:
+    """Return the args portion of v's spine (everything after the head),
+    or an empty list if v is not an App."""
+    if v.type != "app":
+        return []
+    return v.spine[1:]
+
+
+def _from_args(head: Val, args: list) -> Val:
+    """Rebuild a left-associated App chain from head + args list."""
+    v = head
+    for x in args:
+        v = App(v, x)
+    return v
+
+
+def _array_from(xs: list) -> Val:
+    """``A (N 0) xs`` — headed by Nat(0)."""
+    return _from_args(Nat(0), xs)
+
+
+@op("Ix", 2)
+def _ix(args):
+    """``planIx ix r`` — return xs!i where r = A f xs; else Nat(0)."""
+    i_v, r = args
+    E(r)
+    i = _nat(i_v)
+    xs = _spine_args(r)
+    return xs[i] if i < len(xs) else Nat(0)
+
+
+@op("Up", 3)
+def _up(args):
+    """``planUp ix v r`` — replace xs!i with v; return r unchanged if out of range."""
+    i_v, v, r = args
+    E(r)
+    i = _nat(i_v)
+    if r.type != "app":
+        return r
+    spine = r.spine
+    xs = spine[1:]
+    if i >= len(xs):
+        return r
+    new_xs = list(xs)
+    new_xs[i] = v
+    return _from_args(spine[0], new_xs)
+
+
+@op("UpUniq", 3)
+def _up_uniq(args):
+    """Same as Up (inplace optimization deferred — matches Plan.hs TODO)."""
+    return _up(args)
+
+
+def _ix_n(n: int):
+    """Factory for the Ix0..Ix7 shorthand ops (1-arg, fixed index n)."""
+    def _f(args):
+        r = args[0]
+        E(r)
+        xs = _spine_args(r)
+        return xs[n] if n < len(xs) else Nat(0)
+    return _f
+
+
+for _i in range(8):
+    OPS[f"Ix{_i}"] = (1, _ix_n(_i))
+
+
+@op("Slice", 3)
+def _slice(args):
+    """``planSlice o n r`` — slice args[o : o+n] of r into a new array."""
+    o_v, n_v, r = args
+    E(r)
+    if r.type != "app":
+        return Nat(0)
+    o = _nat(o_v)
+    n = _nat(n_v)
+    xs = _spine_args(r)
+    sz = len(xs)
+    if o > sz:
+        return Nat(0)
+    rsz = min(sz - o, n)
+    if rsz == 0:
+        return Nat(0)
+    return _array_from(xs[o:o + rsz])
+
+
+@op("Weld", 2)
+def _weld(args):
+    """``planWeld x y`` — concatenate args of x and y into a new array."""
+    x, y = args
+    E(x); E(y)
+    xs = _spine_args(x)
+    ys = _spine_args(y)
+    combined = xs + ys
+    return _array_from(combined) if combined else Nat(0)
+
+
+@op("Rep", 3)
+def _rep(args):
+    """``planRep hd item sz`` — A (N (nat hd)) (replicate (nat sz) item)."""
+    hd_v, item, sz_v = args
+    E(hd_v); E(sz_v)
+    hd = _nat(hd_v)
+    n = _nat(sz_v)
+    if n == 0:
+        return Nat(hd)
+    return _from_args(Nat(hd), [item] * n)
+
+
+@op("Row", 3)
+def _row(args):
+    """``planRow hd sz xs`` — stream xs via ix0/ix1 to build an array of sz elems."""
+    hd_v, sz_v, xs_v = args
+    E(hd_v); E(sz_v); E(xs_v)
+    hd = _nat(hd_v)
+    n = _nat(sz_v)
+    if n == 0:
+        return Nat(hd)
+    # Stream xs via ix0/ix1 to collect n elements.
+    elems = []
+    cur = xs_v
+    for _ in range(n):
+        E(cur)
+        cur_xs = _spine_args(cur)
+        elems.append(cur_xs[0] if cur_xs else Nat(0))
+        cur = cur_xs[1] if len(cur_xs) > 1 else Nat(0)
+    return _from_args(Nat(hd), elems)

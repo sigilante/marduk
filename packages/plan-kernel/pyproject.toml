@@ -8,18 +8,17 @@ version = "0.1.0"
 description = "Jupyter kernel for interactive PLAN evaluation."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
 authors = [
     { name = "Neal Davis", email = "davisneale@gmail.com" },
 ]
 keywords = ["plan", "jupyter", "kernel", "ipykernel", "gallowglass"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: MIT License",
     "Framework :: IPython",
     "Framework :: Jupyter",
     "Intended Audience :: Developers",
     "Intended Audience :: Education",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Education",

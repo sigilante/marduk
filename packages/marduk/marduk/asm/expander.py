@@ -3,17 +3,20 @@
 Port of ``vendor/reaver/src/hs/PlanAssembler.hs`` lines 158-306 (Macro
 enum, ``expand1``, ``macroexpand``, ``thunk``, ``lawExp``, ``compileExpr``).
 
-Surface macros supported in the Plan Asm subset: ``#pin``, ``#law``,
-``#app``, ``#bind``. ``#macro`` and ``#export`` are recognized but
-rejected — they require module-loading semantics that don't make sense
-in a notebook (per PLAN's "Out of scope" notes). User-defined macros
-(which are created by ``#macro``) are therefore also unsupported.
+Surface macros supported: ``#pin``, ``#law``, ``#app``, ``#bind``,
+``#macro``. ``#export`` is recognized but rejected (no module to export
+to). User-defined macros (created by ``#macro``) are fully supported:
+the macro value is called as ``macro_fn(bst(env), form)`` where
+``bst(env)`` is the environment serialized as a PLAN BST value
+(matching PlanAssembler.hs's ``bst`` function), and ``form`` is the
+raw unevaluated form. The result is macroexpanded recursively.
 
 The expander is shape-preserving: a ``Val`` from the parser comes in, a
 ``Val`` ready for ``thunk`` + runtime evaluation comes out.
 ``macroexpand`` walks ``(0 head args...)`` forms; ``expand1`` produces
 the (1 ...)-wrapped expansions that ``thunk`` then unwraps before runtime
-evaluation.
+evaluation. User macro results are returned unwrapped (they are raw
+expanded forms, not literal-quoted values).
 
 Lifted from ``packages/plan-kernel/plan_kernel/expander.py`` (which itself
 ports PlanAssembler.hs); the changes here are translating from
@@ -70,42 +73,102 @@ class MacroError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Env — top-level mutable environment.
+# Env — top-level mutable environment, stored as a PLAN BST natively.
 # ---------------------------------------------------------------------------
 
-class Env:
-    """Top-level environment.
+# Per sol: storing as a BST avoids a full O(n log n) dict-to-BST rebuild on
+# every user macro call, and eliminates stale-BST bugs that would arise from
+# lazily converting a mutable dict.  The PLAN BST is the canonical wire format
+# (PlanAssembler.hs ``bst``), so storing it directly makes ``_env_to_bst``
+# an O(1) field read.
+#
+# BST structure (mirrors PlanAssembler.hs):
+#   Empty          = Nat(0)
+#   Node k m v l r = adt k [m, v, l, r]
+#                  = App(App(App(App(Nat(k), m), v), l), r)
+# where m = Nat(str_nat("macro")) or Nat(str_nat("value")).
+# Spine of a non-empty node: [Nat(k), m, v, left, right].
 
-    Maps name nats (raw Python ints) to ``(value, is_macro)`` tuples.
-    ``#bind`` adds entries with ``is_macro=False``; ``#macro`` would add
-    ``is_macro=True`` entries but the kernel rejects ``#macro``, so all
-    entries are values.
+def _bst_macro_bit(is_macro: bool) -> "Val":
+    if is_macro:
+        return Nat(str_nat("macro"))
+    return Nat(str_nat("value"))
+
+
+def _bst_node(k: int, is_macro: bool, v: "Val", left: "Val", right: "Val") -> "Val":
+    return _adt(k, [_bst_macro_bit(is_macro), v, left, right])
+
+
+def _bst_insert(node: "Val", key: int, val: "Val", is_macro: bool) -> "Val":
+    """Unbalanced BST insert (or update). Returns the new root."""
+    if node.type == "nat":  # empty
+        return _bst_node(key, is_macro, val, Nat(0), Nat(0))
+    spine = node.spine           # [Nat(k), m, v, left, right]
+    k = spine[0].nat
+    if key == k:                 # update in place
+        return _bst_node(k, is_macro, val, spine[3], spine[4])
+    if key < k:
+        return _bst_node(k, spine[1].nat == str_nat("macro"), spine[2],
+                         _bst_insert(spine[3], key, val, is_macro), spine[4])
+    return _bst_node(k, spine[1].nat == str_nat("macro"), spine[2],
+                     spine[3], _bst_insert(spine[4], key, val, is_macro))
+
+
+def _bst_lookup(node: "Val", key: int):
+    """Return ``(value, is_macro)`` or ``None``. O(depth)."""
+    while node.type != "nat":   # Nat(0) = empty sentinel
+        spine = node.spine
+        k = spine[0].nat
+        if key == k:
+            return (spine[2], spine[1].nat == str_nat("macro"))
+        node = spine[3] if key < k else spine[4]
+    return None
+
+
+def _bst_collect_keys(node: "Val", out: list) -> None:
+    """In-order key traversal into ``out``."""
+    if node.type == "nat":
+        return
+    spine = node.spine
+    _bst_collect_keys(spine[3], out)
+    out.append(spine[0].nat)
+    _bst_collect_keys(spine[4], out)
+
+
+class Env:
+    """Top-level environment backed by a PLAN BST.
+
+    ``#bind`` adds entries with ``is_macro=False``; ``#macro`` adds
+    entries with ``is_macro=True``. When a macro name appears as the
+    head of a ``(0 ...)`` form, ``_resolve_macro`` returns a USER
+    sentinel and ``_expand1`` calls the value as ``fn(bst(env), form)``.
+
+    Storing as a BST rather than a Python dict means ``_env_to_bst``
+    is an O(1) field read and there are no stale-conversion bugs.
     """
 
     def __init__(self):
-        self._d: dict[int, tuple] = {}
+        self._bst: Val = Nat(0)   # empty BST
 
     def get(self, key: int):
-        """Return ``(value, is_macro)`` or ``None``."""
-        return self._d.get(key)
+        """Return ``(value, is_macro)`` or ``None``. O(depth)."""
+        return _bst_lookup(self._bst, key)
 
     def put(self, key: int, val, is_macro: bool = False) -> None:
-        # Convenience: auto-wrap a Python int as a ``Nat`` so callers can
-        # do ``env.put(str_nat("answer"), 42)`` without first coercing.
-        # Anything that isn't a Val and isn't an int is stored as-is —
-        # the runtime will surface the error if it's malformed.
         if isinstance(val, int) and not isinstance(val, Val):
             val = Nat(val)
-        self._d[key] = (val, is_macro)
+        self._bst = _bst_insert(self._bst, key, val, is_macro)
 
     def reset(self) -> None:
-        self._d.clear()
+        self._bst = Nat(0)
 
     def names(self) -> list[int]:
-        return list(self._d.keys())
+        out: list[int] = []
+        _bst_collect_keys(self._bst, out)
+        return out
 
     def __contains__(self, key: int) -> bool:
-        return key in self._d
+        return _bst_lookup(self._bst, key) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +224,23 @@ def _pretty_nat(n: int) -> str:
     return str(n)
 
 
+def _adt(k: int, xs: list) -> Val:
+    """``adt k xs`` — headed by ``Nat(k)``, left-folded Apps. Empty → ``Nat(k)``."""
+    v: Val = Nat(k)
+    for x in xs:
+        v = App(v, x)
+    return v
+
+
+def _env_to_bst(env: Env) -> Val:
+    """Return ``env``'s PLAN BST value (PlanAssembler.hs: ``bst env``).
+
+    With BST-native storage this is an O(1) field read — no conversion needed.
+    The macro ABI passes this as the first argument to user macro functions.
+    """
+    return env._bst
+
+
 # ---------------------------------------------------------------------------
 # Macro resolution.
 # ---------------------------------------------------------------------------
@@ -170,7 +250,8 @@ def _resolve_macro(head: Val, locals_dict: dict[int, int], env: Env):
     form) names a macro that should expand.
 
     Locals shadow env. An env entry with ``is_macro=False`` is a plain
-    bound value, not a macro. Builtin macro names only fire when the
+    bound value, not a macro. User macros (``is_macro=True``) return a
+    ``("USER", val)`` sentinel. Builtin macro names only fire when the
     symbol is neither in locals nor in env.
     """
     if not _is_nat(head):
@@ -182,9 +263,7 @@ def _resolve_macro(head: Val, locals_dict: dict[int, int], env: Env):
     if entry is not None:
         _val, is_macro = entry
         if is_macro:
-            raise MacroError(
-                f"user macros are not supported (symbol: {_pretty_nat(s)!r})"
-            )
+            return ("USER", _val)
         return None
     return _BUILTIN_MACRO_NAMES.get(s)
 
@@ -224,6 +303,7 @@ def macroexpand(val: Val, env: Env, locals_dict: dict[int, int] | None = None) -
         if not xs:
             return val
         head = xs[0]
+        evaluate(head)  # force thunks — in Haskell lazy pattern matching does this implicitly
         mac = _resolve_macro(head, locals_dict, env)
         if mac is None:
             expanded = [macroexpand(x, env, locals_dict) for x in xs]
@@ -239,7 +319,16 @@ def macroexpand(val: Val, env: Env, locals_dict: dict[int, int] | None = None) -
 # expand1 — single macro step.
 # ---------------------------------------------------------------------------
 
-def _expand1(mac: str, val: Val, env: Env) -> Val:
+def _expand1(mac, val: Val, env: Env) -> Val:
+    # USER sentinel from _resolve_macro — call the macro PLAN function.
+    # ABI (per PlanAssembler.hs expand1 USER branch):
+    #   macro_fn(bst(env), form) → expanded_form
+    # The result is returned raw (no (1 ...) wrap); macroexpand recurses on it.
+    if isinstance(mac, tuple) and mac[0] == "USER":
+        macro_val = mac[1]
+        env_bst = _env_to_bst(env)
+        return evaluate(App(App(macro_val, env_bst), val))
+
     elems = _list_elems("expand1", val)
     # elems[0] is the head sym (the macro name); elems[1:] are the macro args.
 
@@ -258,6 +347,7 @@ def _expand1(mac: str, val: Val, env: Env) -> Val:
         if len(elems) != 3:
             raise MacroError(f"#bind: bad form: {val!r}")
         nm = elems[1]
+        evaluate(nm)  # thunks from user macros arrive unevaluated; force to WHNF
         if not _is_nat(nm):
             raise MacroError(f"#bind: bad bind-key: {nm!r}")
         result = _eval(elems[2], env)
@@ -272,10 +362,15 @@ def _expand1(mac: str, val: Val, env: Env) -> Val:
         return App(Nat(1), evaluate(_apple(vs)))
 
     if mac == _MACRO:
-        raise MacroError(
-            "#macro is not supported "
-            "(user macros require module-loading semantics)"
-        )
+        if len(elems) != 3:
+            raise MacroError(f"#macro: bad form: {val!r}")
+        nm = elems[1]
+        evaluate(nm)  # thunks from user macros arrive unevaluated; force to WHNF
+        if not _is_nat(nm):
+            raise MacroError(f"#macro: bad bind-key: {nm!r}")
+        result = _eval(elems[2], env)
+        env.put(nm.nat, result, is_macro=True)
+        return App(Nat(1), Nat(nm.nat))
 
     if mac == _EXPORT:
         raise MacroError(
@@ -297,7 +392,12 @@ def thunk(top: Val, env: Env) -> Val:
     * ``(1 x)`` → ``x`` (unwraps the macro-layer's literal-quotation)
     * bare ``Nat(n)`` (n != 0) → look up in env, error if unbound
     * ``(0 args...)`` → ``apple`` of recursively-thunked args
+
+    Input may be an unevaluated PLAN application (e.g. ``App(Ix2, x)`` from a
+    user macro body slot). Force to WHNF first so source-form inspection works.
+    In Haskell this is handled implicitly by lazy pattern matching.
     """
+    evaluate(top)
     parts = top.spine
 
     if len(parts) == 1 and _is_nat(parts[0]) and parts[0].nat == 0:
@@ -322,6 +422,7 @@ def thunk(top: Val, env: Env) -> Val:
 # ---------------------------------------------------------------------------
 
 def _eval(val: Val, env: Env) -> Val:
+    evaluate(val)  # force thunks from user macro bodies before macroexpand
     return evaluate(thunk(macroexpand(val, env), env))
 
 
@@ -343,6 +444,7 @@ def _law_exp(tag_form: Val, sig_form: Val, forms: list[Val], env: Env) -> Val:
 
     tag = _eval(tag_form, env)
 
+    evaluate(sig_form)  # force thunks produced by user macros
     sig_args = _list_elems("sig", sig_form)
     if not sig_args:
         raise MacroError("sig: empty signature")
@@ -398,6 +500,10 @@ def _parse_bind(v: Val) -> tuple[int, Val]:
 # ---------------------------------------------------------------------------
 
 def _compile_expr(locals_dict: dict[int, int], val: Val, env: Env) -> Val:
+    # Force any thunks produced by user-macro expansions before inspecting shape.
+    # Source forms are data (arity 0) so evaluate() is a no-op for them; live
+    # PLAN applications (e.g. an Up call that builds the law body) reduce here.
+    evaluate(val)
     # Nat 0 → (0 0)
     if _is_nat(val) and val.nat == 0:
         return _law_quote(Nat(0))
