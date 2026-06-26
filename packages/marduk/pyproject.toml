@@ -3,8 +3,8 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "marduk"
-version = "0.1.0"
+name = "marduk-plan"
+version = "0.2.0"
 description = "Python implementation of the PLAN instruction set."
 readme = "README.md"
 requires-python = ">=3.10"
