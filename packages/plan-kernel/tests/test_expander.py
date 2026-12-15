@@ -227,14 +227,21 @@ def test_juxt_splice_inside_law():
     assert env.get(str_nat("_01")) is not None
 
 
+def test_macro_binds_a_user_macro():
+    _, env = _drive('(#macro foo "bar")')
+    value, is_macro = env.get(str_nat("foo"))
+    assert is_macro
+    assert value.nat == str_nat("bar")
+
+
 # ---------------------------------------------------------------------------
 # Rejection of unsupported macros.
 # ---------------------------------------------------------------------------
 
-def test_macro_macro_rejected():
+def test_malformed_macro_rejected():
     with pytest.raises(MacroError) as exc_info:
-        _drive('(#macro foo "bar")')
-    assert "#macro is not supported" in str(exc_info.value)
+        _drive("(#macro foo)")
+    assert "#macro: bad form" in str(exc_info.value)
 
 
 def test_export_rejected():
