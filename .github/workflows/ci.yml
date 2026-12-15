@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      # Both in one command, so plan-kernel is tested against the marduk in
+      # this commit rather than the release on PyPI.
+      - name: Install both packages
+        run: pip install -e 'packages/marduk[dev]' -e 'packages/plan-kernel[dev]'
+
+      - name: Test marduk
+        working-directory: packages/marduk
+        run: python -m pytest -rs
+
+      - name: Test plan-kernel
+        if: ${{ !cancelled() }}
+        working-directory: packages/plan-kernel
+        run: python -m pytest -rs
+
+  reaver:
+    # The tests that need Reaver: marduk.runtime against the real runtime,
+    # and plan-kernel's parser on Reaver's own source files.  They skip in
+    # the job above.
+    name: Reaver comparison
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Keep in step with vendor.lock in sigilante/gallowglass.
+      REAVER_REV: f72fe24da8716200dc89d81f32b65b340e6a9924
+      REAVER_DIR: ${{ github.workspace }}/packages/reaver
+    steps:
+      - uses: actions/checkout@v4
+
+      # plan-kernel's parser tests look for Reaver at packages/reaver.
+      - name: Check out Reaver
+        uses: actions/checkout@v4
+        with:
+          repository: sol-plunder/reaver
+          ref: ${{ env.REAVER_REV }}
+          path: packages/reaver
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install both packages
+        run: pip install -e 'packages/marduk[dev]' -e 'packages/plan-kernel[dev]'
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v27
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Cache Nix store
+        uses: actions/cache@v4
+        with:
+          path: /nix/store
+          key: nix-${{ runner.os }}-${{ hashFiles('packages/reaver/flake.lock') }}
+          restore-keys: nix-${{ runner.os }}-
+
+      # Built first because each test gives Reaver only 120 seconds.
+      - name: Build plan-assembler
+        working-directory: packages/reaver
+        run: nix develop --command cabal build plan-assembler
+
+      # A skip here means Reaver was not found, so it fails the job.
+      - name: Run the Reaver tests
+        run: |
+          set -o pipefail
+          (cd packages/marduk && python -m pytest -v -rs tests/test_differential.py) | tee reaver.log
+          (cd packages/plan-kernel && python -m pytest -v -rs tests/test_parser.py) | tee -a reaver.log
+          if grep -q SKIPPED reaver.log; then
+            echo '::error::Reaver tests were skipped'
+            exit 1
+          fi
