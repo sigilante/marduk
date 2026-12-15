@@ -179,12 +179,25 @@ def _check(*vs: Value) -> None:
             raise ValueError(f"naturals are not negative: {v}")
 
 
+#: Importing marduk raises Python's recursion limit to 50,000.  From 3.11
+#: that is safe, since a Python-to-Python call uses no C stack.  On 3.10
+#: deep recursion would overflow the C stack and kill the process before
+#: reaching the limit, so there evaluation runs under a lower one.
+_STACK_LIMIT = None if sys.version_info >= (3, 11) else 5_000
+
+
 def _guard(fn, *args):
     """Run an internal rule, reporting stack exhaustion as PlanTooDeep."""
+    limit = sys.getrecursionlimit()
     try:
+        if _STACK_LIMIT is not None and limit > _STACK_LIMIT:
+            sys.setrecursionlimit(_STACK_LIMIT)
         return fn(*args)
     except RecursionError:
         raise PlanTooDeep("Python stack exhausted") from None
+    finally:
+        if sys.getrecursionlimit() != limit:
+            sys.setrecursionlimit(limit)
 
 
 def clo(head: Value, *args: Value) -> Value:
@@ -503,6 +516,3 @@ def _norm(x: Value) -> Value:
                 node.x, node.y = done[0], tuple(done[1:])
             node.forced = True
             o = node
-
-
-sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))

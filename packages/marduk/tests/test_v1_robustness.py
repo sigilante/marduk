@@ -74,6 +74,13 @@ def test_stack_exhaustion_is_plan_too_deep(both):
             run()
 
 
+def test_recursion_limit_is_restored():
+    before = sys.getrecursionlimit()
+    with pytest.raises(PlanTooDeep):
+        apply(count_up(), [10**6])
+    assert sys.getrecursionlimit() == before
+
+
 def test_norm_of_deep_data_does_not_use_python_stack():
     v = 0
     for _ in range(50_000):
