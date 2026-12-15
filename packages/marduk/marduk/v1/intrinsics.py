@@ -111,9 +111,11 @@ DEC = _law(1, "Dec", elim(q(K1_0), q(K3_0), q(K2_0), q(0), q(IDENT), 1))
 _SUB_STEP = _law(3, "SubStep", call(1, memo(call(q(DEC), 2)), 3))  # sub a k
 SUB_C = _law(2, "SubC", elim(q(0), q(0), q(0), 1, call(q(_SUB_STEP), 0, 1), 2))
 
-# mul a b: a = 0 -> 0; a = k+1 -> add b (mul k b)
+# mul a b: a = 0 -> 0, after evaluating b (Reaver's Mul evaluates both);
+# a = k+1 -> add b (mul k b)
+_ZERO_AFTER = _law(1, "ZeroAfter", elim(q(0), q(0), q(0), q(0), q(K1_0), 1))
 _MUL_STEP = _law(3, "MulStep", call(q(ADD_C), 2, call(1, 3, 2)))  # mul b k
-MUL_C = _law(2, "MulC", elim(q(0), q(0), q(0), q(0), call(q(_MUL_STEP), 0, 2), 1))
+MUL_C = _law(2, "MulC", elim(q(0), q(0), q(0), call(q(_ZERO_AFTER), 2), call(q(_MUL_STEP), 0, 2), 1))
 
 # iszero b
 ISZERO = _law(1, "IsZero", elim(q(0), q(0), q(0), q(1), q(K1_0), 1))

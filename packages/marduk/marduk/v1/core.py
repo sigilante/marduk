@@ -32,19 +32,32 @@ Spec ambiguities, and the reading taken here
   inert and a pinned law keeps its arity.
 * Normalising a cyclic value never finishes, per the spec.  Rather than
   loop, :func:`norm` raises :class:`PlanDiverge` when it re-enters a node
-  it is already normalising.  That node's normalisation could never have
-  finished, so the only observable difference is that the program stops.
-  By name, a cyclic let is not a cycle in memory: each evaluation of the
-  binding builds a fresh node, so normalising it unfolds without end and
-  stops with :class:`PlanTooDeep` instead.
+  it is already normalising.  An unmemoized cyclic let evaluated by name
+  is not a cycle in memory: it unfolds into fresh nodes without end, and
+  stops with :class:`PlanTooDeep` at the depth limit instead.
+* A let slot bound to itself (``a = a``, or ``a = b; b = a``) is an
+  indirection to itself, which the spec leaves undefined.  Forcing it
+  raises :class:`PlanDiverge`.
+
+Outcomes
+--------
+
+:class:`PlanCrash` means the rules crash.  :class:`PlanDiverge` means they
+would never finish.  :class:`PlanTooDeep` is a limit of this
+implementation and says nothing about the program.  They are unrelated
+classes, so ``except PlanCrash`` catches only real crashes.
 
 Evaluation strategy
 -------------------
 
 The spec evaluates thunks by name: evaluating a ``Thk`` does not record
 its value.  That is the default here.  ``set_memoize(True)`` records the
-value of every evaluated thunk (by need).  The two modes give the same
-results; only the cost differs.  Tests run both.
+value of every evaluated thunk (by need).  For a program that finishes,
+the two modes are meant to agree, and testing has found no exception.
+For a program that never finishes they can differ: by need, a shared memo
+can meet its own hole and crash where the rules unfold forever.  By name
+is therefore the reference.  By need also keeps every thunk of a tail
+loop until the loop ends, so such loops use memory linear in their length.
 """
 
 from __future__ import annotations
@@ -58,7 +71,7 @@ __all__ = [
     "law", "pin", "clo", "data",
     "eval_", "apply", "norm", "arity", "nat", "deref",
     "primop", "PRIMOPS",
-    "set_memoize", "memoize_enabled",
+    "set_memoize", "memoize_enabled", "set_max_depth",
 ]
 
 # ---------------------------------------------------------------------------
@@ -74,9 +87,9 @@ class PlanCrash(Exception):
     a reserved ``(3 t)`` body, or an unknown primop."""
 
 
-class PlanDiverge(PlanCrash):
+class PlanDiverge(Exception):
     """The rules would never finish (normalising a cyclic value).  Raised
-    instead of looping; a conforming program never observes a result."""
+    instead of looping.  Not a crash: the rules give no result at all."""
 
 
 class PlanTooDeep(RuntimeError):
@@ -123,19 +136,6 @@ def deref(v: Value) -> Value:
     return v
 
 
-def _set(o: Node, src: Value) -> Node:
-    """``set o src``: overwrite ``o`` with ``src``'s contents and flag."""
-    if type(src) is int:
-        # A natural cannot be copied into a cell's fields; an indirection
-        # to it is observationally the same.
-        o.k, o.x, o.y, o.z = IND, src, None, None
-        o.forced = True
-        return o
-    o.k, o.x, o.y, o.z = src.k, src.x, src.y, src.z
-    o.forced = src.forced
-    return o
-
-
 _SELF_LOOP = object()
 
 
@@ -149,18 +149,6 @@ def _alias(o: Node, target: Value) -> None:
         o.z = _SELF_LOOP
         return
     o.k, o.x, o.y, o.z = IND, target, None, None
-
-
-def _forced(v: Value) -> bool:
-    v = deref(v)
-    return type(v) is int or v.forced
-
-
-def _setforced(v: Value) -> Value:
-    v = deref(v)
-    if type(v) is Node:
-        v.forced = True
-    return v
 
 
 # ---------------------------------------------------------------------------
@@ -180,28 +168,65 @@ def _clo(head: Value, args: Sequence[Value]) -> Value:
     return Node(CLO, head, tuple(args))
 
 
+def _check(*vs: Value) -> None:
+    """Reject host values that are not PLAN values.  Shallow."""
+    for v in vs:
+        if type(v) is Node:
+            continue
+        if type(v) is not int:
+            raise TypeError(f"not a PLAN value: {v!r}")
+        if v < 0:
+            raise ValueError(f"naturals are not negative: {v}")
+
+
+def _guard(fn, *args):
+    """Run an internal rule, reporting stack exhaustion as PlanTooDeep."""
+    try:
+        return fn(*args)
+    except RecursionError:
+        raise PlanTooDeep("Python stack exhausted") from None
+
+
 def clo(head: Value, *args: Value) -> Value:
     """Build a value ``head[*args]`` by applying, as the rules do."""
-    if not args:
-        return head
-    return apply(eval_(head), list(args))
+    return apply(head, args)
 
 
 def data(tag: int, *args: Value) -> Value:
     """An inert closure with a natural head, such as ``[x y]`` (tag 0)."""
     if type(tag) is not int:
         raise TypeError("data: tag must be a natural")
+    _check(tag, *args)
     return _clo(tag, args)
 
 
 def law(a: Value, m: Value, b: Value) -> Node:
     """Make a law as primop 1 does: ``Law (norm a) (norm m) (norm b)``."""
+    _check(a, m, b)
     return Node(LAW, norm(a), norm(m), norm(b))
 
 
 def pin(x: Value) -> Node:
     """Make a pin as primop 0 does: ``Pin (eval x)``."""
     return Node(PIN, eval_(x))
+
+
+def eval_(x: Value) -> Value:
+    """``eval``: evaluate to weak head normal form."""
+    _check(x)
+    return _guard(_eval, x)
+
+
+def apply(h: Value, xs: Sequence[Value]) -> Value:
+    """Apply ``h`` to the arguments ``xs`` and evaluate the result."""
+    _check(h, *xs)
+    return _guard(_eval, _thunks(h, xs))
+
+
+def norm(x: Value) -> Value:
+    """``norm``: normalise fully.  Closures are normalised in place."""
+    _check(x)
+    return _guard(_norm, x)
 
 
 # ---------------------------------------------------------------------------
@@ -251,8 +276,8 @@ def memoize_enabled() -> bool:
     return _MEMOIZE
 
 
-def eval_(x: Value) -> Value:
-    """``eval``: evaluate to weak head normal form.
+def _eval(x: Value) -> Value:
+    """The rule ``eval``.
 
     Saturated calls are trampolined: ``eval (Thk f x)`` applies, and a
     saturated application continues the loop on ``call h xs`` instead of
@@ -268,7 +293,7 @@ def eval_(x: Value) -> Value:
         if k == THK:
             if _MEMOIZE:
                 chain.append(x)
-            h = eval_(x.x)
+            h = _eval(x.x)
             xs: list[Value] = [x.y]
             # apply h xs, inlined so a saturated call loops.
             while True:
@@ -284,15 +309,22 @@ def eval_(x: Value) -> Value:
                 if ar == n:
                     x = _call(h, xs)
                     break
-                h = eval_(_call(h, xs[:ar]))
+                h = _eval(_call(h, xs[:ar]))
                 xs = xs[ar:]
             # A saturated call yields an expression to evaluate; an
             # unsaturated one yields a closure in WHNF.  Either way, loop.
             continue
         if k == MEMO:
             inner = x.x
-            _set(x, Node(HOLE))
-            v = eval_(inner)
+            x.k, x.x = HOLE, None
+            try:
+                v = _eval(inner)
+            except BaseException:
+                # The evaluation gave no value, so put the memo back: a
+                # host that retries must not meet a stale hole.  Plain
+                # assignment, because the stack may be exhausted.
+                x.k, x.x = MEMO, inner
+                raise
             _alias(x, v)
             x = v
             break
@@ -306,15 +338,17 @@ def eval_(x: Value) -> Value:
     return x
 
 
-def apply(h: Value, xs: list[Value]) -> Value:
-    """``apply``: apply a value in WHNF to arguments."""
-    if not xs:
-        return eval_(h)
-    return eval_(_thunks(h, xs))
+#: Active native code: id(pin) -> function.  Managed by marduk.v1.jets,
+#: which also keeps each pin alive so that its id stays unique.
+_JETS: dict[int, Any] = {}
 
 
 def _call(h: Value, xs: list[Value]) -> Value:
     """``call``: run a saturated call; the variables are ``h`` then ``xs``."""
+    if _JETS:
+        jet = _JETS.get(id(h))
+        if jet is not None:
+            return jet(*xs)
     lw = _law_of(h)
     m, b = lw.y, deref(lw.z)
     if type(b) is Node:
@@ -375,16 +409,16 @@ def _op(t: Value, xs: list[Value]) -> Value:
     t = deref(t)
     n = len(xs)
     if t == 0 and n == 1:
-        return Node(PIN, eval_(xs[0]))
+        return Node(PIN, _eval(xs[0]))
     if t == 1 and n == 3:
-        return Node(LAW, norm(xs[0]), norm(xs[1]), norm(xs[2]))
+        return Node(LAW, _norm(xs[0]), _norm(xs[1]), _norm(xs[2]))
     if t == 2 and n == 1:
-        return norm(xs[0])
+        return _norm(xs[0])
     if t == 3 and n == 1:
-        return nat(eval_(xs[0])) + 1
+        return nat(_eval(xs[0])) + 1
     if t == 4 and n == 7:
         _c, p, l, a, z, m, o = xs
-        return _elim(p, l, a, z, m, eval_(o))
+        return _elim(p, l, a, z, m, _eval(o))
     raise PlanCrash(("op: no primop", t, n))
 
 
@@ -410,7 +444,7 @@ _PRIMOP_NAMES = {0: "Pin", 1: "Law", 2: "Force", 3: "Inc", 4: "Elim"}
 
 def primop(t: int, name: Value | None = None) -> Node:
     """The pinned law for primop ``t``: ``Pin (Law arity name (2 t))``."""
-    if t not in PRIMOPS:
+    if type(t) is not int or t not in PRIMOPS:
         raise ValueError(f"no primop {t}")
     if name is None:
         name = int.from_bytes(_PRIMOP_NAMES[t].encode(), "little")
@@ -421,47 +455,54 @@ def primop(t: int, name: Value | None = None) -> Node:
 # Full normalisation
 # ---------------------------------------------------------------------------
 
-def norm(x: Value) -> Value:
-    """``norm``: normalise fully.
-
-    Raises :class:`PlanDiverge` on a cycle in memory, and
-    :class:`PlanTooDeep` if Python's stack runs out first.
-    """
-    try:
-        return _norm(x, set())
-    except RecursionError:
-        raise PlanTooDeep("norm: Python stack exhausted") from None
+_MAX_DEPTH = 200_000
 
 
-def _norm(x: Value, active: set[int]) -> Value:
-    return _setforced(_renorm(eval_(x), active))
+def set_max_depth(n: int) -> None:
+    """How deeply nested a value :func:`norm` will follow before raising
+    :class:`PlanTooDeep`.  The bound exists because a value that unfolds
+    forever would otherwise use all memory."""
+    global _MAX_DEPTH
+    _MAX_DEPTH = n
 
 
-def _renorm(o: Value, active: set[int]) -> Value:
-    o = deref(o)
-    if _forced(o):
-        return o
-    key = id(o)
-    if key in active:
-        raise PlanDiverge("norm: cyclic value")
-    k = o.k
-    if k == CLO:
-        active.add(key)
-        try:
-            f = _norm(o.x, active)
-            xs = tuple(_norm(a, active) for a in o.y)
-        finally:
-            active.discard(key)
-        _set(o, Node(CLO, f, xs))
-        return o
-    if k == PIN:
-        active.add(key)
-        try:
-            _norm(o.x, active)
-        finally:
-            active.discard(key)
-        return o
-    return o
+def _norm(x: Value) -> Value:
+    """The rules ``norm``, ``renorm`` and ``norms``, with an explicit
+    stack.  Children are evaluated and normalised head first, then
+    arguments left to right, as the rules do."""
+    active: set[int] = set()
+    # Frames: [node, children, normalised children so far]
+    stack: list[tuple[Node, tuple, list]] = []
+    while True:
+        o = deref(_eval(x))
+        if type(o) is Node and not o.forced:
+            if o.k == CLO or o.k == PIN:
+                if id(o) in active:
+                    raise PlanDiverge("norm: cyclic value")
+                if len(stack) >= _MAX_DEPTH:
+                    raise PlanTooDeep("norm: depth limit reached")
+                active.add(id(o))
+                kids = (o.x, *o.y) if o.k == CLO else (o.x,)
+                stack.append((o, kids, []))
+                x = kids[0]
+                continue
+            o.forced = True
+        # ``o`` is normal: hand it to its parent, finishing every parent
+        # whose last child this was.
+        while True:
+            if not stack:
+                return o
+            node, kids, done = stack[-1]
+            done.append(o)
+            if len(done) < len(kids):
+                x = kids[len(done)]
+                break
+            stack.pop()
+            active.discard(id(node))
+            if node.k == CLO:                  # only closures are overwritten
+                node.x, node.y = done[0], tuple(done[1:])
+            node.forced = True
+            o = node
 
 
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))

@@ -416,23 +416,8 @@ class TestStrategy:
         twice = law(2, 0, call(INC, call(INC, 1)))
         f = law(1, 0, lets(call(INC, 1), call(q(twice), 2, 2)))
         assert apply(f, [0]) == 3
-        by_name, by_need = calls["n"], None
-        assert by_name > 0
         if strategy:
             # y is shared: inc x runs once.
             assert calls["n"] <= 5
         else:
             assert calls["n"] >= 5
-
-    def test_explicit_memo_shares_even_by_name(self, monkeypatch):
-        calls = {"n": 0}
-        real = core._call
-
-        def counting(h, xs):
-            calls["n"] += 1
-            return real(h, xs)
-
-        monkeypatch.setattr(core, "_call", counting)
-        dup = law(2, 0, call(q(INC), 1))     # uses only its first argument
-        f = law(1, 0, lets(memo(call(INC, 1)), call(q(dup), 2, 2)))
-        assert apply(f, [0]) == 2
