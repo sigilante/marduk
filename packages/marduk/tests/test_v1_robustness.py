@@ -1,0 +1,221 @@
+"""Failure handling, limits and native code in marduk.v1.
+
+Most of these pin defects found when the evaluator was reviewed.
+"""
+
+import itertools
+import sys
+
+import pytest
+
+from marduk import v1
+from marduk.v1 import (
+    Node, PlanCrash, PlanDiverge, PlanTooDeep, THK, MEMO,
+    apply, arity, data, deref, eval_, law, norm, pin, primop,
+)
+from marduk.v1 import core, jets
+from marduk.v1.intrinsics import ARITY, INTRINSICS, call, lets, memo, q
+
+INC, ELIM = primop(3), primop(4)
+
+
+@pytest.fixture(autouse=True)
+def clean():
+    yield
+    v1.set_memoize(False)
+    v1.set_max_depth(200_000)
+    for p in INTRINSICS.values():
+        jets.unregister_jet(p)
+    jets.set_jets(True)
+
+
+@pytest.fixture(params=[False, True], ids=["by-name", "by-need"])
+def both(request):
+    v1.set_memoize(request.param)
+
+
+def test_outcomes_are_unrelated_classes():
+    assert not issubclass(PlanDiverge, PlanCrash)
+    assert not issubclass(PlanTooDeep, PlanCrash)
+
+
+def test_failed_memo_can_be_retried(both):
+    state = {"fail": True}
+    p = pin(law(1, 0, 1))
+
+    def flaky(x):
+        if state["fail"]:
+            raise KeyboardInterrupt
+        return 7
+
+    jets.register_jet(p, flaky)
+    try:
+        m = Node(MEMO, Node(THK, p, 0))
+        with pytest.raises(KeyboardInterrupt):
+            eval_(m)
+        state["fail"] = False
+        assert eval_(m) == 7
+    finally:
+        jets.unregister_jet(p)
+
+
+def count_up():      # F n = inc (F (n-1)), not a tail call
+    step = law(2, 0, call(q(INC), call(1, 2)))
+    z = q(0)
+    return law(1, 0, call(q(ELIM), z, z, z, z, z, call(q(step), 0), 1))
+
+
+def test_stack_exhaustion_is_plan_too_deep(both):
+    f = count_up()
+    for run in (lambda: apply(f, [10**6]),
+                lambda: eval_(Node(THK, f, 10**6)),
+                lambda: pin(Node(THK, f, 10**6))):
+        with pytest.raises(PlanTooDeep):
+            run()
+
+
+def test_recursion_limit_is_restored():
+    before = sys.getrecursionlimit()
+    with pytest.raises(PlanTooDeep):
+        apply(count_up(), [10**6])
+    assert sys.getrecursionlimit() == before
+
+
+def test_norm_of_deep_data_does_not_use_python_stack():
+    v = 0
+    for _ in range(50_000):
+        v = data(0, v)
+    assert deref(norm(v)).forced
+
+
+def test_norm_depth_limit():
+    v1.set_max_depth(10)
+    v = 0
+    for _ in range(11):
+        v = data(0, v)
+    with pytest.raises(PlanTooDeep):
+        norm(v)
+
+
+def test_norm_of_shared_acyclic_data_is_fine(both):
+    s = data(4, 1)
+    assert norm(data(0, s, s, data(0, s)))
+
+
+def test_norm_of_memo_cycle_diverges_even_by_name():
+    f = law(1, 0, lets(memo(call(q(0), q(1), 2)), 2))
+    with pytest.raises(PlanDiverge):
+        norm(apply(f, [0]))
+
+
+def test_by_need_may_crash_where_the_rules_never_finish():
+    # The documented difference between the strategies.
+    last = law(2, 0, 2)
+    first = law(1, 0, call(q(ELIM), q(0), q(0), q(0), q(last), q(0), q(0), 1))
+    k = law(1, 0, call(q(0), memo(call(q(first), 1))))
+    f = law(1, 0, lets(call(q(k), 2), call(q(first), 2)))
+    with pytest.raises(PlanTooDeep):
+        apply(f, [0])
+    v1.set_memoize(True)
+    with pytest.raises(PlanCrash):
+        apply(f, [0])
+
+
+def test_let_aliases(both):
+    assert apply(law(1, 0, lets(3, q(5), 2)), [0]) == 5     # a = b; b = 5
+    with pytest.raises(PlanDiverge):
+        apply(law(1, 0, lets(3, 2, 2)), [0])                # a = b; b = a
+
+
+def test_pinned_head_is_variable_zero(both):
+    p = pin(law(1, 0, 0))
+    assert deref(apply(p, [1])) is p
+
+
+def test_primop_and_reserved_forms_with_two_args_are_constants(both):
+    for tag in (2, 3):
+        assert deref(apply(law(1, 0, data(tag, 8, 9)), [0])).x == tag
+
+
+def test_memo_by_name_evaluates_once(monkeypatch):
+    n = {"calls": 0}
+    p = pin(law(1, 0, 1))
+
+    def counted(x):
+        n["calls"] += 1
+        return 2
+
+    jets.register_jet(p, counted)
+    use = call(q(INTRINSICS["Add"]), 2, 2)
+    try:
+        assert apply(law(1, 0, lets(memo(call(q(p), 1)), use)), [0]) == 4
+        assert n["calls"] == 1
+        n["calls"] = 0
+        assert apply(law(1, 0, lets(call(q(p), 1), use)), [0]) == 4
+        assert n["calls"] == 2
+    finally:
+        jets.unregister_jet(p)
+
+
+@pytest.mark.parametrize("bad", [True, None, 1.5, "x"])
+def test_host_values_are_checked(bad):
+    for make in (lambda: pin(bad), lambda: law(bad, 0, 0), lambda: data(0, bad),
+                 lambda: apply(INC, [bad]), lambda: eval_(bad), lambda: norm(bad)):
+        with pytest.raises(TypeError):
+            make()
+
+
+def test_negative_naturals_are_rejected():
+    for make in (lambda: law(-1, 0, 0), lambda: data(-1, 1), lambda: data(0, -5),
+                 lambda: apply(INC, [-1])):
+        with pytest.raises(ValueError):
+            make()
+
+
+# --- native code agrees with the laws, including how they fail -------------
+
+def outcome(p, args):
+    try:
+        return ("value", deref(norm(apply(p, args))))
+    except PlanCrash:
+        return ("crash",)
+    except PlanDiverge:
+        return ("diverge",)
+
+
+def arguments():
+    crash = law(1, 0, data(3, 0))
+    loop = law(1, 0, lets(2, 2))
+    two = law(2, 0, 1)
+    return {
+        "0": lambda: 0, "1": lambda: 1, "5": lambda: 5,
+        "pin": lambda: pin(3), "law": lambda: two,
+        "closure": lambda: data(4, 7, 8), "partial": lambda: apply(two, [1]),
+        "thunk": lambda: Node(THK, INC, 2),
+        "crash": lambda: Node(THK, crash, 0),
+        "diverge": lambda: Node(THK, loop, 0),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(INTRINSICS))
+def test_jet_matches_law(name, both):
+    jets.install_intrinsic_jets()
+    p = INTRINSICS[name]
+    for combo in itertools.product(arguments().items(), repeat=ARITY[name]):
+        args = lambda: [mk() for _, mk in combo]
+        jets.set_jets(False)
+        slow = outcome(p, args())
+        jets.set_jets(True)
+        fast = outcome(p, args())
+        assert repr(slow) == repr(fast), (name, [k for k, _ in combo])
+
+
+def test_jets_handle_large_numbers():
+    jets.install_intrinsic_jets()
+    assert apply(INTRINSICS["Mul"], [2**200, 3**100]) == 2**200 * 3**100
+
+
+def test_only_pinned_laws_can_have_jets():
+    for v in (3, law(1, 0, 1), pin(3)):
+        with pytest.raises(TypeError):
+            jets.register_jet(v, lambda x: x)
