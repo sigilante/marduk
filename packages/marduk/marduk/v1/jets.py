@@ -2,16 +2,34 @@
 
 The spec allows an implementation to "replace any pinned law with its own
 code ... as long as the result is identical" (Conformance).  A jet is a
-Python function registered against one pinned law, by identity.  When a
-saturated call's head is that pin, :func:`marduk.v1.core._call` runs the
-function on the unevaluated arguments instead of the law's body.
+Python function registered against a law's name and arity, as planchez
+does: when a saturated call's head is a pinned law (or a pin of one) with
+that name and arity, :func:`marduk.v1.core._call` runs the function on the
+unevaluated arguments instead of the law's body.  So any law of that name
+and arity, however it was built, gets the jet, and each name can have one
+meaning only.
+
+Matching by name and arity is deliberate scaffolding.  The correct key is
+the pin's identity, its SHA-256 seed hash (:mod:`marduk.v1.seed`), so that
+only the exact law a jet was checked against gets it.  But every change to
+a law changes its hash, so while the jetted laws are still changing (as
+planchez's are), names are kept.  Once the jet laws are frozen, the key
+should become the hash; ``Node.z`` already caches it on each pin, so the
+lookup stays cheap.
 
 Jets are a speed mechanism, never a correctness one: the law is the
 definition.  ``set_jets(False)`` turns every jet off so that the spec
 path runs, which is how the differential tests check each jet.
 
-The default table, :func:`install_intrinsic_jets`, covers
-:mod:`marduk.v1.intrinsics`.
+Two tables:
+
+* :func:`install_planchez_jets`: planchez's table (``Add``, ``Sub``,
+  ``Mul``, ``Div``, ``Equal``, ``SeedHash``), with its meanings.  Ben
+  expects to extend it; add names here as it grows.
+* :func:`install_intrinsic_jets`: the above, plus native code for the
+  rest of :mod:`marduk.v1.intrinsics` (the Reaver-derived names planchez
+  does not have).  If planchez later takes one of these names with a
+  different meaning, its meaning wins and the intrinsic law must change.
 """
 
 from __future__ import annotations
@@ -20,35 +38,43 @@ from typing import Callable
 
 from . import core
 from .core import Node, PlanCrash, CLO, PIN, LAW, deref, nat
-from .core import _eval
+from .core import _eval, _norm
 
 __all__ = [
     "register_jet", "unregister_jet", "set_jets", "jets_enabled",
-    "install_intrinsic_jets",
+    "install_planchez_jets", "install_intrinsic_jets", "clear_jets",
 ]
 
-# id(pin) -> (pin, fn).  The pin is kept so that its id cannot be reused.
-_REGISTRY: dict[int, tuple[Node, Callable]] = {}
+_REGISTRY: dict[tuple[int, int], Callable] = {}
 _ENABLED = True
 
 
+def _key(name, arity: int) -> tuple[int, int]:
+    if isinstance(name, str):
+        name = int.from_bytes(name.encode(), "little")
+    return (name, arity)
+
+
 def _sync() -> None:
-    core._JETS = {k: fn for k, (_, fn) in _REGISTRY.items()} if _ENABLED else {}
+    core._JETS = dict(_REGISTRY) if _ENABLED else {}
 
 
-def register_jet(p: Node, fn: Callable) -> None:
-    """Run ``fn(*args)`` in place of the pinned law ``p``.  ``fn`` gets the
-    arguments unevaluated and must return the value the law would."""
-    p = deref(p)
-    inner = deref(p.x) if type(p) is Node and p.k == PIN else None
-    if not (type(inner) is Node and inner.k == LAW):
-        raise TypeError("register_jet: expected a pinned law")
-    _REGISTRY[id(p)] = (p, fn)
+def register_jet(name, arity: int, fn: Callable) -> None:
+    """Run ``fn(*args)`` in place of any pinned law named ``name`` (text or
+    a natural) with ``arity`` arguments.  ``fn`` gets the arguments
+    unevaluated and must return the value the law would, crashing or
+    failing to finish where the law does."""
+    _REGISTRY[_key(name, arity)] = fn
     _sync()
 
 
-def unregister_jet(p: Node) -> None:
-    _REGISTRY.pop(id(deref(p)), None)
+def unregister_jet(name, arity: int) -> None:
+    _REGISTRY.pop(_key(name, arity), None)
+    _sync()
+
+
+def clear_jets() -> None:
+    _REGISTRY.clear()
     _sync()
 
 
@@ -67,35 +93,32 @@ def jets_enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 # Identical results include crashes and divergence, so each jet evaluates
-# the arguments its law evaluates, in the same order.  Sub, Div, Mod and
-# Rsh look at their second argument first.
+# the arguments its law evaluates, in the same order: left to right.
 
 def _n(x) -> int:
     return nat(_eval(x))
 
 
 def _sub(x, y):
-    b = _n(y)
-    return max(_n(x) - b, 0)
+    a = _n(x)
+    return max(a - _n(y), 0)
 
 
 def _rsh(x, n):
-    k = _n(n)
-    return _n(x) >> k
+    a = _n(x)
+    return a >> _n(n)
 
 
 def _div(x, y):
+    a = _n(x)
     b = _n(y)
-    if b == 0:
-        raise PlanCrash("Div: division by zero")
-    return _n(x) // b
+    return a // b if b else 0
 
 
 def _mod(x, y):
+    a = _n(x)
     b = _n(y)
-    if b == 0:
-        raise PlanCrash("Mod: division by zero")
-    return _n(x) % b
+    return a % b if b else a
 
 
 def _cmp(x, y):
@@ -156,8 +179,69 @@ _INTRINSIC_JETS: dict[str, Callable] = {
 }
 
 
+# planchez's table (plan/jets.sls).  Equal normalises both, left then
+# right, and compares structurally; SeedHash gives a pin's hash as the
+# natural of its 32 bytes then a byte 1, and 0 for anything else.
+
+def _plan_equal(x, y) -> bool:
+    stack = [(x, y)]
+    while stack:
+        a, b = stack.pop()
+        a, b = deref(a), deref(b)
+        if type(a) is int or type(b) is int:
+            if not (type(a) is int and type(b) is int and a == b):
+                return False
+            continue
+        if a.k != b.k:
+            return False
+        if a.k == LAW:
+            stack += [(a.x, b.x), (a.y, b.y), (a.z, b.z)]
+        elif a.k == PIN:
+            stack.append((a.x, b.x))
+        elif a.k == CLO:
+            if len(a.y) != len(b.y):
+                return False
+            stack.append((a.x, b.x))
+            stack += zip(a.y, b.y)
+        else:
+            return False
+    return True
+
+
+def _equal(x, y):
+    a = _norm(x)
+    b = _norm(y)
+    return int(_plan_equal(a, b))
+
+
+def _seed_hash(x):
+    from .seed import pin_hash
+    v = deref(_eval(x))
+    if type(v) is Node and v.k == PIN:
+        return int.from_bytes(pin_hash(v) + b"\x01", "little")
+    return 0
+
+
+PLANCHEZ_JETS: dict[tuple[str, int], Callable] = {
+    ("Add", 2): _INTRINSIC_JETS["Add"],
+    ("Sub", 2): _sub,
+    ("Mul", 2): _INTRINSIC_JETS["Mul"],
+    ("Div", 2): _div,
+    ("Equal", 2): _equal,
+    ("SeedHash", 1): _seed_hash,
+}
+
+
+def install_planchez_jets() -> None:
+    """Register planchez's jet table."""
+    for (name, arity), fn in PLANCHEZ_JETS.items():
+        register_jet(name, arity, fn)
+
+
 def install_intrinsic_jets() -> None:
-    """Register native code for every law in :mod:`marduk.v1.intrinsics`."""
-    from .intrinsics import INTRINSICS
-    for name, p in INTRINSICS.items():
-        register_jet(p, _INTRINSIC_JETS[name])
+    """Register planchez's table and native code for every law in
+    :mod:`marduk.v1.intrinsics`."""
+    from .intrinsics import ARITY
+    install_planchez_jets()
+    for name, fn in _INTRINSIC_JETS.items():
+        register_jet(name, ARITY[name], fn)

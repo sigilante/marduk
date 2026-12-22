@@ -3,9 +3,14 @@
 PLAN v1 has five primops (Pin, Law, Force, Inc, Elim).  The named
 operations that Reaver dispatches through opcode 66 (``Add``, ``Eq``,
 ``Hd`` ...) are here written as pinned laws over those five, so that a
-v1 program can use them with nothing beyond the spec.  Each law's meaning
-follows Reaver's definition in ``Plan.hs`` (``op 66``), which reads every
-argument with ``nat`` (anything not a natural counts as 0):
+v1 program can use them with nothing beyond the spec.  Each law reads
+every argument with ``nat`` (anything not a natural counts as 0), and
+the arithmetic laws evaluate all their arguments, left to right, before
+anything else.  The names come from Reaver's ``op 66``.  Where planchez's
+jet table has the same name (``Add``, ``Sub``, ``Mul``, ``Div``), the
+meaning is planchez's, since a runtime matches jets by name and arity and
+so each name can have one meaning only.  That is why ``Div`` by 0 gives 0
+here, where Reaver crashes:
 
 ==========  =====  ==================================================
 name        arity  result
@@ -14,8 +19,8 @@ Dec         1      nat x - 1, or 0
 Add         2      nat x + nat y
 Sub         2      nat x - nat y, or 0 if that is negative
 Mul         2      nat x * nat y
-Div         2      nat x // nat y; crashes if nat y is 0
-Mod         2      nat x mod nat y; crashes if nat y is 0
+Div         2      nat x // nat y, or 0 if nat y is 0
+Mod         2      nat x mod nat y, or nat x if nat y is 0
 Eq          2      1 if nat x == nat y, else 0
 Cmp         2      0, 1 or 2 as nat x is less than, equal to or above nat y
 Bex         1      2 ** nat n
@@ -94,7 +99,10 @@ K1_0, K2_0, K3_0 = _const(1, 0), _const(2, 0), _const(3, 0)
 K1_1 = _const(1, 1)
 KEEP2, KEEP3, KEEP4 = _keep(2), _keep(3), _keep(4)
 IDENT = _law(1, "Ident", 1)
-CRASH = _law(1, "Crash", data(3, 0))      # (3 t) is reserved: calling crashes
+
+# seq x y: evaluate x, then return y, whatever x is
+SEQ = _law(2, "Seq", elim(call(q(KEEP2), 2), call(q(KEEP4), 2), call(q(KEEP3), 2),
+                          2, call(q(KEEP2), 2), 1))
 
 # A natural for any value: elim's m gets n-1, and Inc gives back n.
 TONAT = _law(1, "ToNat", elim(q(K1_0), q(K3_0), q(K2_0), q(0), q(_INC), 1))
@@ -111,7 +119,7 @@ DEC = _law(1, "Dec", elim(q(K1_0), q(K3_0), q(K2_0), q(0), q(IDENT), 1))
 _SUB_STEP = _law(3, "SubStep", call(1, memo(call(q(DEC), 2)), 3))  # sub a k
 SUB_C = _law(2, "SubC", elim(q(0), q(0), q(0), 1, call(q(_SUB_STEP), 0, 1), 2))
 
-# mul a b: a = 0 -> 0, after evaluating b (Reaver's Mul evaluates both);
+# mul a b: a = 0 -> 0, after evaluating b (Mul evaluates both);
 # a = k+1 -> add b (mul k b)
 _ZERO_AFTER = _law(1, "ZeroAfter", elim(q(0), q(0), q(0), q(0), q(K1_0), 1))
 _MUL_STEP = _law(3, "MulStep", call(q(ADD_C), 2, call(1, 3, 2)))  # mul b k
@@ -133,13 +141,13 @@ _CMP_STEP = _law(3, "CmpStep",                                     # cmp b k
 CMP_C = _law(2, "CmpC", elim(q(0), q(0), q(0), call(q(_CMP_ZERO), 2),
                              call(q(_CMP_STEP), 0, 2), 1))
 
-# div a b: b = 0 -> crash; a < b -> 0; else inc (div (sub a b) b)
+# div a b: b = 0 -> 0; a < b -> 0; else inc (div (sub a b) b)
 _DIV_MORE = _law(4, "DivMore",                                     # div a b _
                  call(q(_INC), call(1, memo(call(q(SUB_C), 2, 3)), 3)))
 _DIV_NZ = _law(4, "DivNz",                                         # div a b _
                elim(q(0), q(0), q(0), q(0), call(q(_DIV_MORE), 1, 2, 3),
                     call(q(CMP_C), 2, 3)))
-DIV_C = _law(2, "DivC", elim(q(0), q(0), q(0), call(q(CRASH), q(0)),
+DIV_C = _law(2, "DivC", elim(q(0), q(0), q(0), q(0),
                              call(q(_DIV_NZ), 0, 1, 2), 2))
 
 # mod a b = sub a (mul (div a b) b)
@@ -153,9 +161,18 @@ BEX_C = _law(1, "BexC", elim(q(0), q(0), q(0), q(1), call(q(_BEX_STEP), 0), 1))
 
 
 def _wrap(name: str, arity: int, core: Node) -> Node:
-    """The public law: ``op x y = core (1 (tonat x)) (1 (tonat y))``."""
-    args = [memo(call(q(TONAT), i)) for i in range(1, arity + 1)]
-    return _law(arity, name, call(q(core), *args))
+    """The public law::
+
+        op x y = a := (1 (tonat x)); b := (1 (tonat y)); seq a (seq b (core a b))
+
+    so the arguments are evaluated left to right before ``core`` runs,
+    whatever order ``core`` looks at them in."""
+    slots = list(range(arity + 1, 2 * arity + 1))
+    ds = [memo(call(q(TONAT), i)) for i in range(1, arity + 1)]
+    r = call(q(core), *slots)
+    for v in reversed(slots):
+        r = call(q(SEQ), v, r)
+    return _law(arity, name, lets(*ds, r))
 
 
 ADD = _wrap("Add", 2, ADD_C)
@@ -190,9 +207,6 @@ SZ = _law(1, "Sz", elim(q(K1_0), q(K3_0), call(q(_SZ_STEP), 0), q(0), q(K1_0), 1
 
 UNPIN = _law(1, "Unpin", elim(q(IDENT), q(K3_0), q(K2_0), q(0), q(K1_0), 1))
 
-# seq x y: evaluate x, then return y, whatever x is
-SEQ = _law(2, "Seq", elim(call(q(KEEP2), 2), call(q(KEEP4), 2), call(q(KEEP3), 2),
-                          2, call(q(KEEP2), 2), 1))
 
 #: Public intrinsics by Reaver name.
 INTRINSICS: dict[str, Node] = {

@@ -348,15 +348,31 @@ def _eval(x: Value) -> Value:
     return x
 
 
-#: Active native code: id(pin) -> function.  Managed by marduk.v1.jets,
-#: which also keeps each pin alive so that its id stays unique.
-_JETS: dict[int, Any] = {}
+#: Active native code: (law name, arity) -> function, for pinned laws.
+#: Managed by marduk.v1.jets.
+_JETS: dict[tuple[int, int], Any] = {}
+
+
+def _jet_for(h: Value):
+    """The jet for a saturated call of ``h``, if ``h`` is a pinned law (or
+    a pin of one) whose name and arity have one."""
+    h = deref(h)
+    if type(h) is not Node or h.k != PIN:
+        return None
+    while type(h) is Node and h.k == PIN:
+        h = deref(h.x)
+    if type(h) is not Node or h.k != LAW:
+        return None
+    m, a = deref(h.y), deref(h.x)
+    if type(m) is not int or type(a) is not int:
+        return None
+    return _JETS.get((m, a))
 
 
 def _call(h: Value, xs: list[Value]) -> Value:
     """``call``: run a saturated call; the variables are ``h`` then ``xs``."""
     if _JETS:
-        jet = _JETS.get(id(h))
+        jet = _jet_for(h)
         if jet is not None:
             return jet(*xs)
     lw = _law_of(h)

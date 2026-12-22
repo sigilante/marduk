@@ -55,10 +55,10 @@ def test_division_matches_reaver(name):
         assert run(name, x, y) == f(x, y), (name, x, y)
 
 
-@pytest.mark.parametrize("name", ["Div", "Mod"])
-def test_division_by_zero_crashes(name):
-    with pytest.raises(PlanCrash):
-        run(name, 5, 0)
+def test_division_by_zero():
+    # planchez's Div gives 0; Mod a 0 = a - (a / 0) * 0 = a
+    assert run("Div", 5, 0) == 0
+    assert run("Mod", 5, 0) == 5
 
 
 def _samples():

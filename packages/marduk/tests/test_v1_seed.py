@@ -150,3 +150,16 @@ def test_notation_prints_naturals_beyond_python_digit_limit():
     digits = "1" + "0" * 5000                 # 10**5000
     r = notation.run_text(f"E[{digits}]==>{digits}\nE[{digits}]")
     assert r.failures == [] and r.lines[1] == f"E[{digits}]\n  = {digits}"
+
+
+def test_seed_hash_jet():
+    from marduk.v1 import jets
+    jets.clear_jets()
+    jets.install_planchez_jets()
+    try:
+        sh = pin(law(1, text("SeedHash"), 0))       # any body: the jet decides
+        p = pin(5)
+        assert core.apply(sh, [p]) == int.from_bytes(pin_hash(p) + b"\x01", "little")
+        assert core.apply(sh, [5]) == 0
+    finally:
+        jets.clear_jets()

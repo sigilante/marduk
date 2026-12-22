@@ -24,9 +24,12 @@ def clean():
     yield
     v1.set_memoize(False)
     v1.set_max_depth(200_000)
-    for p in INTRINSICS.values():
-        jets.unregister_jet(p)
+    jets.clear_jets()
     jets.set_jets(True)
+
+
+def named(arity, name, body):
+    return pin(law(arity, int.from_bytes(name.encode(), "little"), body))
 
 
 @pytest.fixture(params=[False, True], ids=["by-name", "by-need"])
@@ -41,14 +44,14 @@ def test_outcomes_are_unrelated_classes():
 
 def test_failed_memo_can_be_retried(both):
     state = {"fail": True}
-    p = pin(law(1, 0, 1))
+    p = named(1, "Flaky", 1)
 
     def flaky(x):
         if state["fail"]:
             raise KeyboardInterrupt
         return 7
 
-    jets.register_jet(p, flaky)
+    jets.register_jet("Flaky", 1, flaky)
     try:
         m = Node(MEMO, Node(THK, p, 0))
         with pytest.raises(KeyboardInterrupt):
@@ -56,7 +59,7 @@ def test_failed_memo_can_be_retried(both):
         state["fail"] = False
         assert eval_(m) == 7
     finally:
-        jets.unregister_jet(p)
+        jets.unregister_jet("Flaky", 1)
 
 
 def count_up():      # F n = inc (F (n-1)), not a tail call
@@ -140,13 +143,13 @@ def test_primop_and_reserved_forms_with_two_args_are_constants(both):
 
 def test_memo_by_name_evaluates_once(monkeypatch):
     n = {"calls": 0}
-    p = pin(law(1, 0, 1))
+    p = named(1, "Counted", 1)
 
     def counted(x):
         n["calls"] += 1
         return 2
 
-    jets.register_jet(p, counted)
+    jets.register_jet("Counted", 1, counted)
     use = call(q(INTRINSICS["Add"]), 2, 2)
     try:
         assert apply(law(1, 0, lets(memo(call(q(p), 1)), use)), [0]) == 4
@@ -155,7 +158,7 @@ def test_memo_by_name_evaluates_once(monkeypatch):
         assert apply(law(1, 0, lets(call(q(p), 1), use)), [0]) == 4
         assert n["calls"] == 2
     finally:
-        jets.unregister_jet(p)
+        jets.unregister_jet("Counted", 1)
 
 
 @pytest.mark.parametrize("bad", [True, None, 1.5, "x"])
@@ -218,7 +221,15 @@ def test_jets_handle_large_numbers():
     assert apply(INTRINSICS["Mul"], [2**200, 3**100]) == 2**200 * 3**100
 
 
-def test_only_pinned_laws_can_have_jets():
-    for v in (3, law(1, 0, 1), pin(3)):
-        with pytest.raises(TypeError):
-            jets.register_jet(v, lambda x: x)
+def test_jets_match_name_and_arity_of_pinned_laws_only(both):
+    jets.register_jet("Twice", 1, lambda x: 2 * core.nat(core._eval(x)))
+    body = 1                                  # the law itself returns x
+    assert apply(named(1, "Twice", body), [5]) == 10           # pinned
+    assert apply(named(1, "Twice", body), [5]) == 10           # rebuilt
+    assert apply(pin(named(1, "Twice", body)), [5]) == 10      # pin of pin
+    raw = law(1, int.from_bytes(b"Twice", "little"), body)
+    assert apply(raw, [5]) == 5                                # not pinned
+    assert apply(named(2, "Twice", 1), [5, 6]) == 5            # other arity
+    assert apply(named(1, "Thrice", body), [5]) == 5           # other name
+    jets.set_jets(False)
+    assert apply(named(1, "Twice", body), [5]) == 5
