@@ -10,7 +10,7 @@ import itertools
 import pytest
 
 from marduk import v1
-from marduk.v1 import PlanCrash, apply, data, deref, law, pin, Node, CLO
+from marduk.v1 import PlanCrash, apply, core, data, deref, law, pin, Node, CLO
 from marduk.v1.intrinsics import INTRINSICS, ARITY
 
 
@@ -136,3 +136,7 @@ def test_intrinsics_are_pinned_laws_of_the_right_arity():
     for name, v in INTRINSICS.items():
         assert v.k == v1.PIN and deref(v.x).k == v1.LAW
         assert v1.arity(v) == ARITY[name], name
+
+
+def test_laws_run_without_native_code():
+    assert core._JETS == {}

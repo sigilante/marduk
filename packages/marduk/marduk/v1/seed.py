@@ -14,12 +14,19 @@ checks right; planchez's ``plan/seed.sls`` makes the same ones:
   with as many items as its head's arity or more.  Such a closure would
   be a pending call, a computation rather than data.  Every other shape a
   seed can spell is already normal, so this is the whole of the rule;
-* the encoder normalises the pin first, so it never writes one;
+* the encoder normalises the pin first.  The rules never build such a
+  closure, but the notation can (``f[x]`` with ``f`` of arity 1), and
+  normalising leaves it as it is, so the encoder crashes on one rather
+  than write a seed the decoder rejects;
 * the decoder requires the subpins to be referred to first in table
-  order, which the canonical walk guarantees.
+  order, which the canonical walk guarantees, and each to be listed once.
 
-A pin's hash is cached on the pin node (``Node.z``), which is safe because
-the hash is of the pin's normal form, which never changes.
+A pin's hash is recorded on the pin node (``Node.z``) the first time it is
+computed, which is safe because the hash is of the pin's normal form,
+which never changes.  Both directions use explicit stacks, so values and
+pins nested to any depth can be written, read and hashed; a seed larger
+than :data:`MAX_SEED_BYTES` (possible when a value shares its parts)
+stops with :class:`~marduk.v1.core.PlanTooDeep`.
 """
 
 from __future__ import annotations
@@ -61,30 +68,46 @@ def _small(x, lo: int, hi: int) -> bool:
     return type(x) is int and lo <= x <= hi
 
 
+#: The largest seed :func:`seed` will write, in bytes.  A seed spells
+#: out a value as a tree, so a value that shares its parts can have a
+#: seed exponentially larger than the value; past this size writing one
+#: stops with :class:`PlanTooDeep`, a limit of this implementation.
+MAX_SEED_BYTES = 1 << 30
+
+
 def _value_at_rest(x):
-    """``x`` with indirections followed; a normal value has nothing else."""
+    """``x`` with indirections followed.  A normal value has nothing else,
+    and no closure that is a pending call: one headed by a closure, or
+    with as many items as its head's arity or more.  The notation can
+    build those, but no seed holds one (the decoder rejects it), so
+    writing one crashes."""
     x = core.deref(x)
-    if type(x) is Node and x.k not in (LAW, PIN, CLO):
-        raise PlanCrash(("seed: not a normal value", x))
+    if type(x) is Node:
+        k = x.k
+        if k == CLO:
+            h = core.deref(x.x)
+            ar = core.arity(h)
+            if (type(h) is Node and h.k == CLO) or (ar > 0 and len(x.y) >= ar):
+                raise PlanCrash(("seed: closure not in normal form", x))
+        elif k not in (LAW, PIN):
+            raise PlanCrash(("seed: not a normal value", x))
     return x
 
 
-def _walk_subpins(x) -> list[Node]:
-    """The pins ``x`` reaches without passing through another, in the order
-    first met (head, then items; arity, then name, then body), each once
-    by hash."""
-    seen: set[bytes] = set()
+def _direct_pins(x) -> list[Node]:
+    """The pins ``x`` reaches without passing through another, in the
+    order first met (head, then items; arity, then name, then body), each
+    node once."""
+    seen: set[int] = set()
     out: list[Node] = []
     stack = [x]
     while stack:
         v = _value_at_rest(stack.pop())
-        if type(v) is int:
+        if type(v) is int or id(v) in seen:
             continue
+        seen.add(id(v))
         if v.k == PIN:
-            h = pin_hash(v)
-            if h not in seen:
-                seen.add(h)
-                out.append(v)
+            out.append(v)
         elif v.k == LAW:
             stack.extend((v.z, v.y, v.x))
         else:
@@ -93,9 +116,22 @@ def _walk_subpins(x) -> list[Node]:
     return out
 
 
+def _subpins_hashed(x) -> list[Node]:
+    """:func:`_direct_pins`, once each by hash; their hashes are known."""
+    seen: set[bytes] = set()
+    out: list[Node] = []
+    for q in _direct_pins(x):
+        if q.z not in seen:
+            seen.add(q.z)
+            out.append(q)
+    return out
+
+
 def _put_node(out: bytearray, x, index: dict[bytes, int]) -> None:
     stack = [x]
     while stack:
+        if len(out) > MAX_SEED_BYTES:
+            raise core.PlanTooDeep("seed: larger than MAX_SEED_BYTES")
         v = _value_at_rest(stack.pop())
         if type(v) is int:
             _put_nat(out, v)
@@ -117,7 +153,7 @@ def _put_node(out: bytearray, x, index: dict[bytes, int]) -> None:
                 out.append(0x10)
                 stack.extend((v.z, v.y, a))
         else:
-            i = index[pin_hash(v)]
+            i = index[v.z]
             if i <= 6:
                 out.append(i + 1)
             else:
@@ -132,39 +168,78 @@ def _pin(p) -> Node:
     return p
 
 
-def subpins(p) -> list[Node]:
-    """The subpins of the pin ``p``, in the order of its seed's table."""
-    p = _pin(p)
-    core.norm(p)
-    return _walk_subpins(p.x)
-
-
-def seed(p) -> bytes:
-    """The seed of the pin ``p``, which is normalised first."""
-    p = _pin(p)
-    core.norm(p)
-    subs = _walk_subpins(p.x)
-    hashes = [pin_hash(s) for s in subs]
+def _encode(p: Node) -> bytes:
+    """The seed of a normal pin whose subpins all have their hashes."""
+    subs = _subpins_hashed(p.x)
+    hashes = [s.z for s in subs]
     out = bytearray()
     _put_nat(out, int.from_bytes(b"".join(hashes) + b"\x01", "little"))
     _put_node(out, p.x, {h: i for i, h in enumerate(hashes)})
     return bytes(out)
 
 
+def _hash_below(p: Node) -> None:
+    """Give every pin that ``p`` reaches, ``p`` included, its hash,
+    innermost first, with an explicit stack so that pins nested to any
+    depth can be hashed."""
+    stack = [p]
+    active: set[int] = set()
+    while stack:
+        q = stack[-1]
+        if q.z is not None:
+            stack.pop()
+            active.discard(id(q))
+            continue
+        core.norm(q)
+        todo = [s for s in _direct_pins(q.x) if s.z is None]
+        if todo:
+            if id(q) in active:
+                raise core.PlanDiverge("seed: a pin that contains itself")
+            active.add(id(q))
+            stack.extend(reversed(todo))
+            continue
+        q.z = hashlib.sha256(_encode(q)).digest()
+
+
+def subpins(p) -> list[Node]:
+    """The subpins of the pin ``p``, in the order of its seed's table.
+    Normalises ``p`` in place, and records the hashes of the pins in it."""
+    p = _pin(p)
+    core.norm(p)
+    for q in _direct_pins(p.x):
+        _hash_below(q)
+    return _subpins_hashed(p.x)
+
+
+def seed(p) -> bytes:
+    """The seed of the pin ``p``.  Normalises ``p`` in place first, and
+    records the hashes of the pins in it."""
+    p = _pin(p)
+    core.norm(p)
+    for q in _direct_pins(p.x):
+        _hash_below(q)
+    return _encode(p)
+
+
 def pin_hash(p) -> bytes:
-    """The SHA-256 of the pin's seed, cached on the pin."""
+    """The SHA-256 of the pin's seed, recorded on the pin (``Node.z``) the
+    first time it is asked for.  Normalises ``p`` in place."""
     p = _pin(p)
     if p.z is None:
-        p.z = hashlib.sha256(seed(p)).digest()
+        _hash_below(p)
     return p.z
 
 
 # ---------------------------------------------------------------------------
-# Reading.  Every seed that is not canonical crashes.
+# Reading.  Every seed that is not canonical crashes: tested against the
+# rules of seed.md, and against planchez on some 10,000 fuzzed seeds.
 # ---------------------------------------------------------------------------
 
 def table_hashes(bs: bytes) -> list[bytes]:
-    """The hashes in a seed's subpin table, read before anything else."""
+    """The hashes in a seed's subpin table, read before anything else.
+    Crashes unless the table is canonical: written as ``1`` when empty,
+    otherwise as a large natural ending in a byte 1, holding distinct
+    hashes."""
     if not bs:
         raise PlanCrash("seed: empty")
     tag = bs[0]
@@ -173,13 +248,17 @@ def table_hashes(bs: bytes) -> list[bytes]:
     if not 0x08 <= tag < 0x10:
         raise PlanCrash("seed: bad table")
     w = (tag & 7) + 1
-    if 1 + w > len(bs):
+    if 1 + w > len(bs) or bs[w] == 0:
         raise PlanCrash("seed: bad table")
     n = int.from_bytes(bs[1:1 + w], "little")
-    if not (1 + w + n <= len(bs) and (n - 1) % 32 == 0):
-        raise PlanCrash("seed: bad table")
     base = 1 + w
-    return [bs[base + 32 * i: base + 32 * i + 32] for i in range((n - 1) // 32)]
+    if not (32 < n and base + n <= len(bs) and (n - 1) % 32 == 0
+            and bs[base + n - 1] == 1):
+        raise PlanCrash("seed: bad table")
+    hs = [bs[base + 32 * i: base + 32 * i + 32] for i in range((n - 1) // 32)]
+    if len(set(hs)) != len(hs):
+        raise PlanCrash("seed: a subpin listed twice")
+    return hs
 
 
 def unseed(subs: Sequence[Node], bs: bytes) -> Node:
@@ -230,40 +309,8 @@ def unseed(subs: Sequence[Node], bs: bytes) -> Node:
             raise PlanCrash("seed: expected a natural")
         return nat_after(tag)
 
-    def node():
+    def subpin(tag: int) -> Node:
         nonlocal used
-        tag = byte()
-        if is_nat_tag(tag):
-            return nat_after(tag)
-        if tag >= 0x40:                         # closure
-            sss, ttt = (tag >> 3) & 7, tag & 7
-            if sss == 0:
-                k = nat_node()
-                if k <= 7:
-                    raise PlanCrash("seed: not canonical")
-            else:
-                k = sss
-            if ttt == 0:
-                h = node()
-                if _small(h, 0, 6) or (type(h) is Node and h.k == CLO):
-                    raise PlanCrash("seed: bad closure head")
-            else:
-                h = ttt - 1
-            ar = core.arity(h)
-            if ar > 0 and k >= ar:
-                raise PlanCrash("seed: closure not in normal form")
-            return core._clo(h, [node() for _ in range(k)])
-        if tag >= 0x10:                         # law
-            if tag & 15 == 0:
-                a = node()
-                if _small(a, 1, 15):
-                    raise PlanCrash("seed: not canonical")
-            else:
-                a = tag & 15
-            m = node()
-            b = node()
-            return core.law(a, m, b)
-        # pin reference
         if tag == 0:
             i = nat_node()
             if i <= 6:
@@ -278,6 +325,66 @@ def unseed(subs: Sequence[Node], bs: bytes) -> Node:
             raise PlanCrash("seed: subpins out of order")
         return subs[i]
 
+    def check_closure(h, k: int) -> None:
+        ar = core.arity(h)
+        if ar > 0 and k >= ar:
+            raise PlanCrash("seed: closure not in normal form")
+
+    def node():
+        """One value, read with an explicit stack, so that the decoder
+        reads back a seed of any depth the encoder writes.  A frame is
+        ``[kind, values, wanted, first]``: the values read so far for a
+        closure (head, then items) or a law (arity, name, body), how many
+        it needs, and whether the next value read is its written-out head
+        or arity, which has a canonical-form check of its own."""
+        stack: list[list] = []
+        while True:
+            tag = byte()
+            if is_nat_tag(tag):
+                x = nat_after(tag)
+            elif tag >= 0x40:                   # closure
+                sss, ttt = (tag >> 3) & 7, tag & 7
+                if sss == 0:
+                    k = nat_node()
+                    if k <= 7:
+                        raise PlanCrash("seed: not canonical")
+                else:
+                    k = sss
+                if ttt == 0:
+                    stack.append(["clo", [], 1 + k, True])
+                else:
+                    check_closure(ttt - 1, k)
+                    stack.append(["clo", [ttt - 1], 1 + k, False])
+                continue
+            elif tag >= 0x10:                   # law
+                if tag & 15 == 0:
+                    stack.append(["law", [], 3, True])
+                else:
+                    stack.append(["law", [tag & 15], 3, False])
+                continue
+            else:
+                x = subpin(tag)
+            # x is a value: give it to the frames waiting for it.
+            while True:
+                if not stack:
+                    return x
+                fr = stack[-1]
+                if fr[3]:
+                    fr[3] = False
+                    if fr[0] == "clo":
+                        if _small(x, 0, 6) or (type(x) is Node and x.k == CLO):
+                            raise PlanCrash("seed: bad closure head")
+                        check_closure(x, fr[2] - 1)
+                    elif _small(x, 1, 15):
+                        raise PlanCrash("seed: not canonical")
+                fr[1].append(x)
+                if len(fr[1]) < fr[2]:
+                    break
+                stack.pop()
+                vs = fr[1]
+                x = core._clo(vs[0], vs[1:]) if fr[0] == "clo" \
+                    else core.law(vs[0], vs[1], vs[2])
+
     table = _nat_bytes(nat_node())
     k = len(subs)
     if not (table and table[-1] == 1 and len(table) - 1 == 32 * k):
@@ -285,6 +392,8 @@ def unseed(subs: Sequence[Node], bs: bytes) -> Node:
     for i, s in enumerate(subs):
         if table[32 * i: 32 * i + 32] != pin_hash(s):
             raise PlanCrash("seed: subpin hash mismatch")
+    if len({pin_hash(s) for s in subs}) != k:
+        raise PlanCrash("seed: a subpin listed twice")
     x = core._guard(node)
     if pos != n or used != k:
         raise PlanCrash("seed: trailing bytes or unused subpins")

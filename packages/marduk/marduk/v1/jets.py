@@ -14,12 +14,29 @@ the pin's identity, its SHA-256 seed hash (:mod:`marduk.v1.seed`), so that
 only the exact law a jet was checked against gets it.  But every change to
 a law changes its hash, so while the jetted laws are still changing (as
 planchez's are), names are kept.  Once the jet laws are frozen, the key
-should become the hash; ``Node.z`` already caches it on each pin, so the
+should become the hash; ``Node.z`` records it on a pin once computed, so the
 lookup stays cheap.
 
-Jets are a speed mechanism, never a correctness one: the law is the
-definition.  ``set_jets(False)`` turns every jet off so that the spec
-path runs, which is how the differential tests check each jet.
+Jets are a speed mechanism: the law is the definition, and
+``set_jets(False)`` turns every jet off so that the spec path runs.  The
+tests check each intrinsic jet against its law that way, and planchez's
+arithmetic and ``Equal`` jets on its own laws through ``jets.plan``.
+
+``SeedHash`` is the exception.  It gives a pin's hash, which no PLAN v1
+law can compute (``seed.md``: nothing in a running program observes a
+pin's hash), so it is a primitive in all but name: whatever body a law
+called ``SeedHash`` with arity 1 has, the jet replaces it.  It is in the
+table because planchez has it; nothing checks it against a law.
+
+Since a jet replaces any law with its name and arity, a program that
+defines its own ``Add`` with two arguments gets planchez's ``Add``
+instead, once the table is installed.  The registry starts empty; leave
+it so for programs that are not trusted to use these names as planchez
+does.
+
+A jet that would need more memory than Python can give (``Bex``, ``Lsh``
+of a huge shift) stops with :class:`~marduk.v1.core.PlanTooDeep`, as the
+law would exhaust the machine.
 
 Two tables:
 
@@ -85,6 +102,8 @@ def set_jets(enabled: bool) -> None:
 
 
 def jets_enabled() -> bool:
+    """Whether registered jets run.  True by default, with none
+    registered; the registry and this switch are process-wide."""
     return _ENABLED
 
 
@@ -119,6 +138,16 @@ def _mod(x, y):
     a = _n(x)
     b = _n(y)
     return a % b if b else a
+
+
+#: The largest natural, in bits, a shift jet will build.
+MAX_SHIFT_BITS = 1 << 32
+
+
+def _shift(a: int, n: int) -> int:
+    if a and a.bit_length() + n > MAX_SHIFT_BITS:
+        raise core.PlanTooDeep("jet: shift result too large")
+    return a << n
 
 
 def _cmp(x, y):
@@ -164,8 +193,8 @@ _INTRINSIC_JETS: dict[str, Callable] = {
     "Mod": _mod,
     "Eq": lambda x, y: int(_n(x) == _n(y)),
     "Cmp": _cmp,
-    "Bex": lambda n: 1 << _n(n),
-    "Lsh": lambda x, n: _n(x) << _n(n),
+    "Bex": lambda n: _shift(1, _n(n)),
+    "Lsh": lambda x, n: _shift(_n(x), _n(n)),
     "Rsh": _rsh,
     "Type": _type,
     "IsNat": lambda x: int(_type(x) == 0),
@@ -188,6 +217,8 @@ def _plan_equal(x, y) -> bool:
     while stack:
         a, b = stack.pop()
         a, b = deref(a), deref(b)
+        if a is b:
+            continue
         if type(a) is int or type(b) is int:
             if not (type(a) is int and type(b) is int and a == b):
                 return False

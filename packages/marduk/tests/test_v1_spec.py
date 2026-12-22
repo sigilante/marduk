@@ -2,7 +2,9 @@
 
 Each class covers one section of the spec, and each test one clause or
 edge case.  Every test runs twice: by name (the spec's strategy) and with
-every thunk memoized (by need).  The results must agree.
+every thunk memoized (by need).  A program that finishes must give the
+same result both ways; for one that does not, the tests say which way
+each strategy reports it.
 
 Law bodies are written with these encodings, from "Instantiating a law
 body": a natural below the number of variables is a variable; ``(0 x)``
@@ -369,16 +371,28 @@ class TestNorm:
         assert deref(deref(p.x).y[0]) == 2
 
     def test_norm_cycle_never_finishes(self, strategy):
+        # xs = [1 xs]: the head is a constant, so the closure is built at
+        # once and the cycle is in memory either way.
         f = law(1, 0, lets(call(q(0), q(1), 2), 2))
         xs = apply(f, [0])
-        # By need it is a cycle in memory; by name it unfolds forever.
+        with pytest.raises(PlanDiverge):
+            norm(xs)
+
+    def test_norm_cycle_through_a_variable_head(self, strategy):
+        # xs = (h 1 xs) with h the argument: by need it is a cycle in
+        # memory; by name it unfolds forever.
+        f = law(1, 0, lets(call(1, q(1), 2), 2))
+        xs = apply(f, [0])
         with pytest.raises(PlanDiverge if strategy else PlanTooDeep):
             norm(xs)
 
     def test_forcing_a_cyclic_let_never_finishes(self, strategy):
         f = law(1, 0, lets(call(q(0), q(1), 2), call(FORCE, 2)))
-        with pytest.raises(PlanDiverge if strategy else PlanTooDeep):
+        with pytest.raises(PlanDiverge):
             apply(f, [0])
+        g = law(1, 0, lets(call(1, q(1), 2), call(FORCE, 2)))
+        with pytest.raises(PlanDiverge if strategy else PlanTooDeep):
+            apply(g, [0])
 
     def test_let_table_inside_a_call_is_a_constant(self):
         # (1 d r) only means a let table at the top of a body.
@@ -405,20 +419,19 @@ class TestStrategy:
         assert apply(countdown(), [100_000]) == 99
 
     def test_by_name_recomputes_and_by_need_shares(self, monkeypatch, strategy):
-        calls = {"n": 0}
+        calls = {"inc": 0}
         real = core._call
 
         def counting(h, xs):
-            calls["n"] += 1
+            if h is INC:
+                calls["inc"] += 1
             return real(h, xs)
 
         monkeypatch.setattr(core, "_call", counting)
-        # x -> let y = inc x in const2 (inc y) (inc y) ... y used twice
-        twice = law(2, 0, call(INC, call(INC, 1)))
-        f = law(1, 0, lets(call(INC, 1), call(q(twice), 2, 2)))
-        assert apply(f, [0]) == 3
-        if strategy:
-            # y is shared: inc x runs once.
-            assert calls["n"] <= 5
-        else:
-            assert calls["n"] >= 5
+        # x -> let y = inc x in [y y], normalised: y is forced twice.
+        f = law(1, 0, lets(call(INC, 1), call(q(0), 2, 2)))
+        from marduk.v1.notation import show_value
+        assert show_value(norm(apply(f, [0]))) == "[1 1]"
+        # By name each force recomputes y; by need the first is recorded.
+        assert calls["inc"] == (1 if strategy else 2)
+

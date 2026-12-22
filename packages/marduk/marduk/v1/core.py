@@ -33,9 +33,19 @@ Spec ambiguities, and the reading taken here
   inert and a pinned law keeps its arity.
 * Normalising a cyclic value never finishes, per the spec.  Rather than
   loop, :func:`norm` raises :class:`PlanDiverge` when it re-enters a node
-  it is already normalising.  An unmemoized cyclic let evaluated by name
-  is not a cycle in memory: it unfolds into fresh nodes without end, and
-  stops with :class:`PlanTooDeep` at the depth limit instead.
+  it is already normalising.  A cyclic let evaluated by name whose cycle
+  passes through a call (a thunk) is not a cycle in memory: it unfolds
+  into fresh nodes without end, and stops with :class:`PlanTooDeep` at
+  the depth limit instead.
+
+One departure from the letter of the rules, which changes no value and
+no crash: a
+call in a law body whose head is a constant, and which its arguments
+leave short of the head's arity, builds its closure at once instead of a
+thunk that would build it (see ``_short_call``).  planchez's compiler does
+the same, so results in weak head normal form print alike.  A let such as
+``xs = [1 xs]`` is then a cycle in memory under either strategy, so it
+stops with :class:`PlanDiverge` rather than :class:`PlanTooDeep`.
 * A let slot bound to itself (``a = a``, or ``a = b; b = a``) would be an
   indirection to itself.  It stays a hole, so forcing it crashes, and a
   binding that is never used does no harm.  This is what ``planspec``
@@ -178,11 +188,13 @@ def _check(*vs: Value) -> None:
             raise ValueError(f"naturals are not negative: {v}")
 
 
-#: Importing marduk raises Python's recursion limit to 50,000.  From 3.11
-#: that is safe, since a Python-to-Python call uses no C stack.  On 3.10
-#: deep recursion would overflow the C stack and kill the process before
-#: reaching the limit, so there evaluation runs under a lower one.
-_STACK_LIMIT = None if sys.version_info >= (3, 11) else 5_000
+#: Importing marduk raises Python's recursion limit to 50,000.  From 3.12
+#: that is safe: a Python-to-Python call uses no C stack, and a call that
+#: does (through a builtin or a jet) is counted against a separate C limit
+#: that raises RecursionError.  On 3.10 and 3.11 deep recursion would
+#: overflow the C stack and kill the process before reaching the limit,
+#: so there evaluation runs under a lower one.
+_STACK_LIMIT = None if sys.version_info >= (3, 12) else 5_000
 
 
 def _guard(fn, *args):
@@ -310,7 +322,7 @@ def _eval(x: Value) -> Value:
             # apply h xs, inlined so a saturated call loops.
             while True:
                 h = deref(h)
-                if type(h) is Node and h.k == CLO:
+                while type(h) is Node and h.k == CLO:
                     xs = list(h.y) + xs
                     h = deref(h.x)
                 ar = arity(h)
@@ -412,11 +424,53 @@ def _inst(vs: list[Value], b: Value) -> Value:
         if head == 0:
             if len(args) == 1:
                 return args[0]                          # (0 x): constant
+            short = _short_call(vs, args)
+            if short is not None:
+                return short
             f = _inst(vs, args[0])                      # (0 f x ..): call
             return _thunks(f, [_inst(vs, a) for a in args[1:]])
         if head == 1 and len(args) == 1:
             return Node(MEMO, _inst(vs, args[0]))       # (1 x): by need
     return b
+
+
+def _short_call(vs: list[Value], args: Sequence[Value]) -> Value | None:
+    """The closure a call ``(0 f x ..)`` builds, if its head, flattened
+    through nested calls, is a constant that the arguments leave short of
+    its arity (or inert).  Evaluating the thunks would build the same
+    closure without evaluating anything, so no value or crash changes; it
+    is what planchez's compiler does (``norm-call``, ``immediate?``), and
+    makes results print as it prints them.  ``None`` otherwise."""
+    rest: list[Value] = list(args[1:])
+    f = deref(args[0])
+    while True:
+        if type(f) is int:
+            if f < len(vs):
+                return None                     # a variable
+            break                               # a natural constant
+        if f.k != CLO:
+            break                               # a law or pin: itself
+        fh = deref(f.x)
+        if fh == 1 and len(f.y) == 1:
+            return None                         # (1 x): a memo
+        if fh != 0:
+            break                               # a closure: itself
+        if len(f.y) == 1:
+            f = f.y[0]                          # (0 c)
+            break
+        rest = list(f.y[1:]) + rest             # (0 g y ..) as the head
+        f = deref(f.y[0])
+    f = deref(f)
+    items: list[Value] = []
+    if type(f) is Node and f.k == CLO:
+        items = list(f.y)
+        f = deref(f.x)
+    if type(f) is Node and f.k not in (LAW, PIN):
+        return None
+    ar = arity(f)
+    if ar != 0 and len(items) + len(rest) >= ar:
+        return None
+    return _clo(f, items + [_inst(vs, a) for a in rest])
 
 
 def _lets(vs: list[Value], ds: list[Value], r: Value) -> Value:
@@ -474,6 +528,7 @@ def primop(t: int, name: Value | None = None) -> Node:
         raise ValueError(f"no primop {t}")
     if name is None:
         name = int.from_bytes(_PRIMOP_NAMES[t].encode(), "little")
+    _check(name)
     return Node(PIN, Node(LAW, PRIMOPS[t], name, _clo(2, (t,))))
 
 

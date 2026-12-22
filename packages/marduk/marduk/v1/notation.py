@@ -18,12 +18,24 @@ A program is a list of commands:
   ``UNSEED`` reads a seed with no subpins back into a pin.
 
 This is a transcription of planchez's ``plan/notation.sls`` (December
-2026), and prints values the same way, laid out in 80 columns, so its
-outputs can be compared line for line.
+2026), and prints values the same way, laid out in 80 columns, so that
+for the programs tested (Ben's three, and some 260 generated seed
+programs) the outputs agree line for line.  Known differences:
 
-Outcomes the rules do not have are printed as ``DIVERGE[]`` and
-``TOODEEP[]``, so that a program expecting a value or a crash fails on
-them rather than passing.
+* outcomes the rules do not have are printed as ``DIVERGE[]`` and
+  ``TOODEEP[]``, so that a program expecting a value or a crash fails on
+  them rather than passing, where planchez would run on;
+* ``SEED`` of a pin holding a closure that is a pending call (which only
+  the notation can build, as ``f[x]`` with ``f`` of arity 1) crashes
+  here, where planchez writes a seed its own decoder rejects;
+* a definition that never finishes stops the run (``stopped``), as one
+  that crashes does in both.
+
+Every entry point reports nesting too deep for Python's stack as
+:class:`PlanTooDeep`.  The 80-column layout indents each level of a
+value by four, so laying out deeply nested data takes time and space
+quadratic in its depth, as in planchez; only failing and bare commands
+are laid out.
 """
 
 from __future__ import annotations
@@ -166,7 +178,7 @@ def read_items(text: str):
     ends at its first 0 byte."""
     end = text.find("\0")
     src = text if end < 0 else text[:end]
-    items, _ = _sequence(src, False, 0)
+    items, _ = core._guard(_sequence, src, False, 0)
     return [(it[0], src[it[1]:it[2]]) for it in items]
 
 
@@ -259,13 +271,15 @@ def _layout(base0, d, col: int) -> str:
 
 
 def show_value(x) -> str:
-    """A value on one line, as planchez's ``show-value`` prints it."""
-    return _flat(_doc(x))
+    """A value on one line, as planchez's ``show-value`` prints it.
+    :class:`PlanTooDeep` if it is nested too deeply to print."""
+    return core._guard(lambda: _flat(_doc(x)))
 
 
 def pretty_value(x, col: int = 0) -> str:
-    """A value laid out from a column, as planchez's ``pretty-value``."""
-    return _layout(None, _doc(x), col)
+    """A value laid out from a column, as planchez's ``pretty-value``.
+    :class:`PlanTooDeep` if it is nested too deeply to print."""
+    return core._guard(lambda: _layout(None, _doc(x), col))
 
 
 # ---------------------------------------------------------------------------
@@ -366,17 +380,22 @@ def _call_rule(rule: str, args):
     raise BadSyntax("no rule " + rule)
 
 
-def _outcome(rule: str, args) -> tuple[str, str]:
-    """The result, flat for comparing and laid out for display."""
+_OUTCOMES = ((PlanCrash, "CRASH[]"), (PlanDiverge, "DIVERGE[]"),
+             (PlanTooDeep, "TOODEEP[]"))
+
+
+def _outcome(rule: str, args):
+    """The result flat, for comparing, and a function that lays it out
+    for display (only failures and bare commands need it)."""
     try:
         v = core._guard(_call_rule, rule, args)
-        return show_value(v), pretty_value(v, 4)
-    except PlanCrash:
-        return "CRASH[]", "CRASH[]"
-    except PlanDiverge:
-        return "DIVERGE[]", "DIVERGE[]"
-    except PlanTooDeep:
-        return "TOODEEP[]", "TOODEEP[]"
+        flat = show_value(v)
+        return flat, lambda: pretty_value(v, 4)
+    except (PlanCrash, PlanDiverge, PlanTooDeep) as e:
+        for cls, text in _OUTCOMES:
+            if isinstance(e, cls):
+                return text, lambda: text
+        raise
 
 
 def _expected(defs, us) -> str:
@@ -393,10 +412,14 @@ class ProgramResult:
     lines: list[str]          # what planchez prints, one entry per command
     failures: list[str]       # the failing commands, with what they gave
     crashed: bool = False     # a crash outside a command's result
+    #: What stopped the run before its end, outside a command's result:
+    #: "crash" (as planchez stops), or "diverge" or "toodeep" (where
+    #: planchez would run on); None if it ran to the end.
+    stopped: str | None = None
 
     @property
     def ok(self) -> bool:
-        return self.failed == 0 and not self.crashed
+        return self.failed == 0 and self.stopped is None
 
 
 def run_text(text: str) -> ProgramResult:
@@ -405,21 +428,25 @@ def run_text(text: str) -> ProgramResult:
     lines: list[str] = []
     failures: list[str] = []
     ok = bad = 0
-    for item, src in read_items(text):
+    try:
+        items = read_items(text)
+    except PlanTooDeep:
+        return ProgramResult(0, 0, lines, failures, stopped="toodeep")
+    for item, src in items:
         us = _units(item)
         try:
             if (len(us) >= 3 and us[0][0] == "word" and _lower(us[0][1])
                     and us[1] == ("rune", "=")):
-                defs[us[0][1]] = _value_of_units(defs, us[2:])
+                defs[us[0][1]] = core._guard(_value_of_units, defs, us[2:])
                 continue
             if not (len(us) >= 2 and us[0][0] == "word" and _upper(us[0][1])
                     and us[1][0] == "nest" and us[1][1] == "["):
                 raise BadSyntax("not a command")
             rule = us[0][1]
-            args = [_value(defs, i) for i in us[1][2]]
+            args = core._guard(lambda: [_value(defs, i) for i in us[1][2]])
             rest = us[2:]
             if not rest:
-                lines.append(src + "\n  = " + _outcome(rule, args)[1])
+                lines.append(src + "\n  = " + _outcome(rule, args)[1]())
                 continue
             if rest[0] != ("rune", "==>"):
                 raise BadSyntax("expected ==>")
@@ -429,7 +456,7 @@ def run_text(text: str) -> ProgramResult:
                 lines.append("ok    " + src)
                 ok += 1
             else:
-                line = "FAIL  " + src + "\n  got " + display
+                line = "FAIL  " + src + "\n  got " + display()
                 lines.append(line)
                 failures.append(line)
                 bad += 1
@@ -439,7 +466,12 @@ def run_text(text: str) -> ProgramResult:
             failures.append(line)
             bad += 1
         except PlanCrash:
-            return ProgramResult(ok, bad, lines, failures, crashed=True)
+            return ProgramResult(ok, bad, lines, failures, crashed=True,
+                                 stopped="crash")
+        except PlanDiverge:
+            return ProgramResult(ok, bad, lines, failures, stopped="diverge")
+        except PlanTooDeep:
+            return ProgramResult(ok, bad, lines, failures, stopped="toodeep")
     if ok or bad:
         lines.append(f"{ok} passed, {bad} failed")
     return ProgramResult(ok, bad, lines, failures)

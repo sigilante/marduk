@@ -3,14 +3,17 @@
 PLAN v1 has five primops (Pin, Law, Force, Inc, Elim).  The named
 operations that Reaver dispatches through opcode 66 (``Add``, ``Eq``,
 ``Hd`` ...) are here written as pinned laws over those five, so that a
-v1 program can use them with nothing beyond the spec.  Each law reads
-every argument with ``nat`` (anything not a natural counts as 0), and
-the arithmetic laws evaluate all their arguments, left to right, before
-anything else.  The names come from Reaver's ``op 66``.  Where planchez's
-jet table has the same name (``Add``, ``Sub``, ``Mul``, ``Div``), the
-meaning is planchez's, since a runtime matches jets by name and arity and
-so each name can have one meaning only.  That is why ``Div`` by 0 gives 0
-here, where Reaver crashes:
+v1 program can use them with nothing beyond the spec.  The arithmetic
+laws (``Dec`` to ``Rsh`` below) read every argument with ``nat``
+(anything not a natural counts as 0), and evaluate all their arguments,
+left to right, before anything else.  The introspection laws (``Type``
+to ``Unpin``) evaluate their one argument to weak head normal form, and
+``Seq`` its first.  The names come from Reaver's ``op 66``.  Where
+planchez's jet table has the same name (``Add``, ``Sub``, ``Mul``,
+``Div``), the meaning is planchez's, since a runtime matches jets by name
+and arity and so each name can have one meaning only.  That is why
+``Div`` by 0 gives 0 here, where Reaver crashes; ``Mod`` by 0 gives its
+first argument to match, where Reaver's (Haskell's ``mod``) crashes too:
 
 ==========  =====  ==================================================
 name        arity  result
@@ -41,8 +44,10 @@ its first argument, and ``Mul``, ``Div`` and the shifts are far slower.
 A runtime is expected to replace them with native code, as the spec's
 "Conformance" section allows ("It may replace any pinned law with its own
 code ... as long as the result is identical"), which
-:mod:`marduk.v1.jets` does.  Each law takes its arguments through a memo,
-``(1 x)``, so that by-name evaluation does not recompute them.
+:mod:`marduk.v1.jets` does.  Each of ``Dec`` to ``Bex`` takes its
+arguments through a memo, ``(1 x)``, so that by-name evaluation does not
+recompute them; ``Lsh`` and ``Rsh`` pass theirs straight to ``Mul`` and
+``Div``, which do.
 """
 
 from __future__ import annotations

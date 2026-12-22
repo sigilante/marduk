@@ -5,7 +5,7 @@ import hashlib
 import pytest
 
 from marduk.v1 import core, notation
-from marduk.v1.core import PlanCrash, law, pin, data
+from marduk.v1.core import Node, PlanCrash, deref, law, pin, data
 from marduk.v1.seed import seed, pin_hash, unseed, subpins, table_hashes
 
 
@@ -68,8 +68,11 @@ def test_subpins_are_once_each_by_hash_in_walk_order():
 
 
 def test_hash_ignores_sharing_and_thunks():
-    two = core.apply(law(1, 0, core._clo(2, (3,))), [1])   # inc 1, evaluated
-    assert pin_hash(pin(data(0, two))) == pin_hash(pin(data(0, 2)))
+    inc = core.primop(3)
+    t = Node(core.THK, inc, 1)                 # (inc 1), not yet evaluated
+    p = pin(data(0, t, t))                     # one thunk, shared by two items
+    assert deref(p.x).y[0].k == core.THK       # pinning left the items alone
+    assert pin_hash(p) == pin_hash(pin(data(0, 2, 2)))
 
 
 def roundtrip(p):
@@ -154,12 +157,67 @@ def test_notation_prints_naturals_beyond_python_digit_limit():
 
 def test_seed_hash_jet():
     from marduk.v1 import jets
-    jets.clear_jets()
     jets.install_planchez_jets()
-    try:
-        sh = pin(law(1, text("SeedHash"), 0))       # any body: the jet decides
-        p = pin(5)
-        assert core.apply(sh, [p]) == int.from_bytes(pin_hash(p) + b"\x01", "little")
-        assert core.apply(sh, [5]) == 0
-    finally:
-        jets.clear_jets()
+    sh = pin(law(1, text("SeedHash"), 0))       # any body: the jet decides
+    p = pin(5)
+    assert core.apply(sh, [p]) == int.from_bytes(pin_hash(p) + b"\x01", "little")
+    assert core.apply(sh, [5]) == 0
+
+
+# Review findings (December 2026).
+
+def _table(*hashes) -> bytes:
+    from marduk.v1.seed import _put_nat
+    out = bytearray()
+    _put_nat(out, int.from_bytes(b"".join(hashes) + b"\x01", "little"))
+    return bytes(out)
+
+
+def test_a_subpin_listed_twice_is_rejected():
+    five = pin(5)
+    h = pin_hash(five)
+    bs = _table(h, h) + bytes([0x51, 0x01, 0x02])   # [<0> <1>]: both are five
+    with pytest.raises(PlanCrash, match="twice"):
+        unseed([five, five], bs)
+    with pytest.raises(PlanCrash, match="twice"):
+        table_hashes(bs)
+
+
+@pytest.mark.parametrize("hexs", ["080163", "08010101", "0821" + "00" * 33])
+def test_table_hashes_rejects_non_canonical_tables(hexs):
+    with pytest.raises(PlanCrash):
+        table_hashes(bytes.fromhex(hexs))
+
+
+def test_deep_values_round_trip():
+    v = 0
+    for _ in range(60_000):                 # deeper than Python's stack
+        v = core._clo(0, [v, 1])
+    p = Node(core.PIN, v)
+    bs = seed(p)
+    assert seed(unseed([], bs)) == bs
+
+
+def test_deeply_nested_pins_hash():
+    p = pin(0)
+    for _ in range(60_000):
+        p = Node(core.PIN, core._clo(0, [p]))
+    assert len(pin_hash(p)) == 32
+
+
+@pytest.mark.parametrize("prog", [
+    'f={1 "f" 1}\na=(#(f[5]))\nSEED[a]',      # as many items as the arity
+    'b=(#([1][2]))\nSEED[b]',                  # a closure headed by a closure
+])
+def test_encoder_crashes_on_a_pending_call(prog):
+    assert notation.run_text(prog).lines[-1].endswith("= CRASH[]")
+
+
+def test_seed_size_is_capped(monkeypatch):
+    from marduk.v1 import seed as sd
+    monkeypatch.setattr(sd, "MAX_SEED_BYTES", 1 << 16)
+    v = 1
+    for _ in range(64):                     # shares: the seed is 2**64 long
+        v = core._clo(0, [v, v])
+    with pytest.raises(core.PlanTooDeep):
+        seed(Node(core.PIN, v))

@@ -233,3 +233,30 @@ def test_jets_match_name_and_arity_of_pinned_laws_only(both):
     assert apply(named(1, "Thrice", body), [5]) == 5           # other name
     jets.set_jets(False)
     assert apply(named(1, "Twice", body), [5]) == 5
+
+
+# Review findings (December 2026).
+
+def test_huge_shifts_stop_as_too_deep():
+    jets.install_intrinsic_jets()
+    with pytest.raises(PlanTooDeep):
+        apply(INTRINSICS["Bex"], [1 << 70])
+    with pytest.raises(PlanTooDeep):
+        apply(INTRINSICS["Lsh"], [1, 1 << 62])
+
+
+def test_deep_jet_chain_is_too_deep_or_a_value():
+    # On 3.11 this overflowed the C stack and killed the process.
+    jets.install_intrinsic_jets()
+    v = 0
+    for _ in range(10_000):
+        v = Node(core.THK, Node(core.THK, INTRINSICS["Add"], v), 1)
+    try:
+        assert eval_(v) == 10_000
+    except PlanTooDeep:
+        assert sys.version_info < (3, 12)
+
+
+def test_primop_name_must_be_a_natural():
+    with pytest.raises(ValueError):
+        primop(3, -1)
