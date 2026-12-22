@@ -40,6 +40,39 @@ print(result)  # 42
 
 See the [README](packages/marduk/README.md) for further details.
 
+### PLAN v1
+
+`marduk.v1` implements the first version of the PLAN specification (five
+primops, a by-name `eval`, flat let tables), separately from the
+Reaver-era runtime above; nothing in it imports from `marduk.runtime`.
+
+```python
+from marduk.v1 import apply, pin, notation, seed, jets
+from marduk.v1.intrinsics import INTRINSICS
+
+apply(INTRINSICS["Add"], [2, 3])       # 5, by an ordinary PLAN law
+jets.install_planchez_jets()           # native Add, Sub, Mul, Div, Equal, SeedHash
+apply(INTRINSICS["Add"], [2, 3])       # 5, by the jet
+
+seed.pin_hash(pin(5))                  # a pin's identity: the SHA-256 of its seed
+
+notation.run_text('id={1 "id" 1}\nE[(id 7)]==>7').ok   # True
+```
+
+- `marduk.v1.core`: the evaluator (`eval_`, `apply`, `norm`, `law`, `pin`).
+  Results are values or one of `PlanCrash`, `PlanDiverge`, and
+  `PlanTooDeep` (a limit of this implementation, not of the program).
+- `marduk.v1.seed`: seeds and pin hashes, per `seed.md`.
+- `marduk.v1.notation`: the `.plan` test notation planchez reads; Ben's
+  test programs are in `packages/marduk/tests/planchez/`.
+- `marduk.v1.jets`: native code, matched by a pinned law's name and arity.
+  This keying is provisional: once the jet laws are frozen it will be the
+  pin's hash.  Until then a program's own law that happens to be called,
+  say, `Add` with two arguments gets the jet instead, which is not what
+  the spec says; install jets only for programs that use these names as
+  planchez does.  The registry starts empty, and the registry, its on/off
+  switch and the evaluation strategy (`set_memoize`) are process-wide.
+
 ## PLAN Kernel
 
 A Jupyter kernel for interactive PLAN evaluation.

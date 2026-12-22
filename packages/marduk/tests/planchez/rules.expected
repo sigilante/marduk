@@ -1,0 +1,41 @@
+ok    E[(id 5)]==>5
+ok    E[(id id)]==>{1 "id" 1}
+ok    E[(k 3)]==>k[3]
+ok    E[(k 3 4)]==>3
+ok    E[(k 3 4 5)]==>3[5]
+ok    E[((k 3) 4)]==>3
+ok    E[[1 2]]==>[1 2]
+ok    E[(inc 4)]==>5
+ok    E[(inc (inc 4))]==>6
+ok    E[(inc id)]==>1
+ok    E[(elim "c" id 2 3 4 5 (pin 7))]==>7
+ok    E[((pin id) 5)]==>5
+ok    E[(law 1 "f" 1)]==>{1 "f" 1}
+ok    E[((law 1 "f" 1) 9)]==>9
+ok    E[(force [1 (inc 1)])]==>[1 2]
+ok    F[[1 (inc 1)]]==>[1 2]
+ok    E[(elim "c" 1 2 3 "z" 5 0)]==>"z"
+ok    E[(elim "c" 1 2 3 4 id 5)]==>4
+ok    E[(elim "c" id 2 3 4 5 #9)]==>9
+ok    E[(elim "c" 1 {3 0 2} 3 4 5 id)]==>"id"
+ok    E[(elim "c" 1 2 k 4 5 [6 7])]==>[6]
+ok    E[(elim "c" 1 2 {2 0 2} 4 5 [6 7])]==>7
+ok    E[({1 0 2[9]} 1)]==>CRASH[]
+ok    E[({2 0 2[3]} 1 2)]==>CRASH[]
+ok    E[({1 0 3[0]} 1)]==>CRASH[]
+ok    E[?]==>CRASH[]
+ok    E[({1 "v" 1} 9)]==>9
+ok    E[({1 "c" [1]} 9)]==>1
+ok    E[({1 "c" 7} 9)]==>7
+ok    E[({2 "twice" [1 [1 2]]} inc 5)]==>7
+ok    E[({1 "m" 1[[inc 1]]} 1)]==>2
+ok    E[({1 "l" 1[[inc 1] [inc 2]]} 1)]==>3
+ok    E[({1 "l" 1[[inc 3] 5 2]} 1)]==>6
+ok    E[({1 "k" 1[1[5 2]]} 9)]==>1[5 2]
+ok    E[({2 "sel" {1 0 1}} 1 2)]==>"sel"[1 2]
+ok    E[({1 "sel" #{1 0 1}} 1)]==>"sel"[1]
+ok    E[(add 3 4)]==>7
+ok    E[(add 100 23)]==>123
+ok    E[({1 "loop" 1[2 2]} 0)]==>CRASH[]
+ok    E[({1 "knot" 1[1[[inc 2]] 2]} 0)]==>CRASH[]
+40 passed, 0 failed

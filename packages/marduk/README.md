@@ -2,7 +2,7 @@
 
 A standalone Python runtime for the [PLAN virtual machine](https://github.com/xocore-tech/PLAN).
 
-**Status:** pre-alpha. The package is a placeholder — the spec-faithful core, BPLAN op coverage, and jet overlay land in subsequent commits. Until then, callers that need a Python PLAN runtime use [`packages/plan-kernel/`](../plan-kernel/)'s vendored harness.
+**Status:** `marduk.runtime` implements the Reaver-era PLAN, and `marduk.v1` the first version of the PLAN specification; see the [top-level README](../../README.md#plan-v1). The goals below were written for the Reaver-era runtime.
 
 ## Goals
 
