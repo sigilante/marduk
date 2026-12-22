@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "marduk-plan"
-version = "0.2.1"
+version = "0.3.0"
 description = "Python implementation of the PLAN instruction set."
 readme = "README.md"
 requires-python = ">=3.10"
