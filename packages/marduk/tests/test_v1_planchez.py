@@ -44,6 +44,22 @@ def test_program_passes(name, strategy, jets_on):
     assert r.passed > 0
 
 
+def test_jets_fire_on_planchez_laws(strategy):
+    # jets.plan builds its own Add, Sub, Mul, Div and Equal; the jets must
+    # match them by name and arity, or the jets run above tests nothing.
+    jets.install_intrinsic_jets()
+    counts = {}
+    for key, fn in list(jets._REGISTRY.items()):
+        def counted(*xs, fn=fn, key=key):
+            counts[key] = counts.get(key, 0) + 1
+            return fn(*xs)
+        jets.register_jet(key[0], key[1], counted)
+    r = notation.run_program(str(HERE / "jets.plan"))
+    assert r.failures == [] and r.passed > 0
+    for name in ("Add", "Sub", "Mul", "Div", "Equal"):
+        assert counts.get(jets._key(name, 2), 0) > 0, name
+
+
 # Review findings (December 2026): the notation against planchez's
 # printed results, and failures outside a command's result.
 

@@ -66,8 +66,12 @@ notation.run_text('id={1 "id" 1}\nE[(id 7)]==>7').ok   # True
 - `marduk.v1.notation`: the `.plan` test notation planchez reads; Ben's
   test programs are in `packages/marduk/tests/planchez/`.
 - `marduk.v1.jets`: native code, matched by a pinned law's name and arity.
-  The registry starts empty, and the registry, its on/off switch and the
-  evaluation strategy (`set_memoize`) are process-wide.
+  This keying is provisional: once the jet laws are frozen it will be the
+  pin's hash.  Until then a program's own law that happens to be called,
+  say, `Add` with two arguments gets the jet instead, which is not what
+  the spec says; install jets only for programs that use these names as
+  planchez does.  The registry starts empty, and the registry, its on/off
+  switch and the evaluation strategy (`set_memoize`) are process-wide.
 
 ## PLAN Kernel
 

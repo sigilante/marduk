@@ -231,8 +231,10 @@ def pin_hash(p) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Reading.  Every seed that is not canonical crashes: tested against the
-# rules of seed.md, and against planchez on some 10,000 fuzzed seeds.
+# Reading.  Every seed that is not canonical crashes.  The tests have a
+# rejection case for each rule of seed.md; agreement with planchez was
+# checked once (December 2026, some 10,000 fuzzed seeds) by a harness that
+# is not in this repository.
 # ---------------------------------------------------------------------------
 
 def table_hashes(bs: bytes) -> list[bytes]:
@@ -395,8 +397,10 @@ def unseed(subs: Sequence[Node], bs: bytes) -> Node:
     if len({pin_hash(s) for s in subs}) != k:
         raise PlanCrash("seed: a subpin listed twice")
     x = core._guard(node)
-    if pos != n or used != k:
-        raise PlanCrash("seed: trailing bytes or unused subpins")
+    if pos != n:
+        raise PlanCrash("seed: trailing bytes")
+    if used != k:
+        raise PlanCrash("seed: unused subpins")
     p = Node(PIN, x)
     p.z = hashlib.sha256(bs).digest()
     return p

@@ -18,9 +18,11 @@ A program is a list of commands:
   ``UNSEED`` reads a seed with no subpins back into a pin.
 
 This is a transcription of planchez's ``plan/notation.sls`` (December
-2026), and prints values the same way, laid out in 80 columns, so that
-for the programs tested (Ben's three, and some 260 generated seed
-programs) the outputs agree line for line.  Known differences:
+2026), and prints values the same way, laid out in 80 columns.  The
+tests compare ``rules.plan``'s output line for line with planspec's;
+agreement with planchez on some 260 generated seed programs was checked
+once (December 2026) by a harness that is not in this repository.
+Known differences:
 
 * outcomes the rules do not have are printed as ``DIVERGE[]`` and
   ``TOODEEP[]``, so that a program expecting a value or a crash fails on

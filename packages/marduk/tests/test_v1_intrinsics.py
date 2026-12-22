@@ -1,4 +1,6 @@
-"""The v1 intrinsic laws agree with Reaver's ``op 66`` definitions.
+"""The v1 intrinsic laws agree with Reaver's ``op 66`` definitions,
+except where planchez's meaning wins: ``Div`` and ``Mod`` by 0
+(``test_division_by_zero``).
 
 Every intrinsic is run through the spec path (no native code) on small
 inputs, by name and by need, and compared with a Python model of

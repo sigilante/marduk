@@ -37,20 +37,22 @@ Spec ambiguities, and the reading taken here
   passes through a call (a thunk) is not a cycle in memory: it unfolds
   into fresh nodes without end, and stops with :class:`PlanTooDeep` at
   the depth limit instead.
-
-One departure from the letter of the rules, which changes no value and
-no crash: a
-call in a law body whose head is a constant, and which its arguments
-leave short of the head's arity, builds its closure at once instead of a
-thunk that would build it (see ``_short_call``).  planchez's compiler does
-the same, so results in weak head normal form print alike.  A let such as
-``xs = [1 xs]`` is then a cycle in memory under either strategy, so it
-stops with :class:`PlanDiverge` rather than :class:`PlanTooDeep`.
 * A let slot bound to itself (``a = a``, or ``a = b; b = a``) would be an
   indirection to itself.  It stays a hole, so forcing it crashes, and a
   binding that is never used does no harm.  This is what ``planspec``
   gives for the spec's own test program (``E[({1 "loop" 1[2 2]} 0)]``),
   and what planchez does.
+
+One departure from the letter of the rules
+------------------------------------------
+
+A call in a law body whose head is a constant, and which its arguments
+leave short of the head's arity, builds its closure at once instead of a
+thunk that would build it (see ``_short_call``).  No value and no crash
+changes.  planchez's compiler does the same, so results in weak head
+normal form print alike.  A let such as ``xs = [1 xs]`` is then a cycle
+in memory under either strategy, so it stops with :class:`PlanDiverge`
+rather than :class:`PlanTooDeep`.
 
 Outcomes
 --------

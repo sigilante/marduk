@@ -112,7 +112,6 @@ def test_roundtrip(x):
     ("8148" "4981" "81", "a closure as a closure's head"),
     ("8110818080", "the arity 1 written after aaaa = 0"),
     ("8148118080" "85", "{1 0 0}[5]: as many items as the arity"),
-    ("810080", "a pin index of 0 written after iii = 0"),
     ("8101", "a reference to a subpin beyond the table"),
 ])
 def test_rejects(hexs, why):
@@ -165,6 +164,22 @@ def test_seed_hash_jet():
 
 
 # Review findings (December 2026).
+
+def test_subpin_references_must_be_canonical():
+    # Each seed below is well formed but for one rule, and is given every
+    # subpin it lists, so only that rule can reject it.
+    a, b = pin(5), pin(6)
+    ha, hb = pin_hash(a), pin_hash(b)
+    assert unseed([a], _table(ha) + bytes([0x01])) is not None     # <0>
+    with pytest.raises(PlanCrash, match="not canonical"):
+        unseed([a], _table(ha) + bytes([0x00, 0x80]))  # index 0 written long
+    with pytest.raises(PlanCrash, match="unused"):
+        unseed([a, b], _table(ha, hb) + bytes([0x01]))          # b unused
+    good = bytes([0x59, 0x01, 0x02, 0x01])                       # [<0> <1> <0>]
+    assert unseed([a, b], _table(ha, hb) + good) is not None
+    with pytest.raises(PlanCrash, match="out of order"):
+        unseed([a, b], _table(ha, hb) + bytes([0x59, 0x02, 0x01, 0x02]))
+
 
 def _table(*hashes) -> bytes:
     from marduk.v1.seed import _put_nat

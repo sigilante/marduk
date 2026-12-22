@@ -260,3 +260,17 @@ def test_deep_jet_chain_is_too_deep_or_a_value():
 def test_primop_name_must_be_a_natural():
     with pytest.raises(ValueError):
         primop(3, -1)
+
+
+def test_law_primop_normalises_a_then_m_then_b(both):
+    # op 1 is Law (norm a) (norm m) (norm b): when one part crashes and
+    # another never finishes, the earlier part decides the outcome.
+    law_op = primop(1)
+    cyc = Node(core.CLO, 0, (None,))
+    cyc.y = (cyc,)                          # [[[...]]]: norm never finishes
+    with pytest.raises(PlanCrash):
+        apply(law_op, [Node(core.HOLE), cyc, 0])
+    with pytest.raises(PlanDiverge):
+        apply(law_op, [1, cyc, Node(core.HOLE)])
+    with pytest.raises(PlanCrash):
+        apply(law_op, [1, Node(core.HOLE), cyc])
