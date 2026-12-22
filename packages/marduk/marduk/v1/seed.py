@@ -6,11 +6,15 @@ SHA-256 hashes of the pins the contents reach without passing through
 another pin, then the contents.  A pin's identity is the SHA-256 of its
 seed.
 
-Where ``seed.md`` is silent, this follows planchez's ``plan/seed.sls``:
+A seed holds a value in normal form.  ``seed.md`` does not yet say so
+(Ben, December 2026: it should), but it is what makes the following
+checks right; planchez's ``plan/seed.sls`` makes the same ones:
 
 * the decoder rejects a closure whose head is itself a closure, and one
-  with as many items as its head's arity or more (it would not be in weak
-  head normal form, so it is not a value at rest);
+  with as many items as its head's arity or more.  Such a closure would
+  be a pending call, a computation rather than data.  Every other shape a
+  seed can spell is already normal, so this is the whole of the rule;
+* the encoder normalises the pin first, so it never writes one;
 * the decoder requires the subpins to be referred to first in table
   order, which the canonical walk guarantees.
 
