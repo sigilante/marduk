@@ -13,12 +13,13 @@ A program is a list of commands:
 * ``name=value`` binds a lower-case name;
 * ``R[x ..]==>want`` runs the rule ``R`` on the arguments and compares
   the result's printed form with ``want``'s, where ``CRASH[]`` stands for
-  a crash.  ``E`` evaluates to weak head normal form and ``F`` normalises.
+  a crash.  ``E`` evaluates to weak head normal form and ``F`` normalises;
+  ``SEED`` and ``PINHASH`` give a pin's seed and hash as naturals, and
+  ``UNSEED`` reads a seed with no subpins back into a pin.
 
 This is a transcription of planchez's ``plan/notation.sls`` (December
-2026), and prints values the same way, so its outputs can be compared
-line for line.  Only the one-line printed form is implemented, not the
-80-column layout.
+2026), and prints values the same way, laid out in 80 columns, so its
+outputs can be compared line for line.
 
 Outcomes the rules do not have are printed as ``DIVERGE[]`` and
 ``TOODEEP[]``, so that a program expecting a value or a crash fails on
@@ -27,13 +28,14 @@ them rather than passing.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 
 from . import core
 from .core import (Node, PlanCrash, PlanDiverge, PlanTooDeep,
                    LAW, PIN, CLO, THK, MEMO, HOLE, IND)
 
-__all__ = ["read_items", "show_value", "run_program", "run_text",
+__all__ = ["read_items", "show_value", "pretty_value", "run_program", "run_text",
            "ProgramResult", "BadSyntax"]
 
 
@@ -62,6 +64,19 @@ _PUNCT = set("'\"()[]{}")
 
 def _rune(c: str) -> bool:
     return not (_space(c) or c in _PUNCT or _word(c) or _digit(c))
+
+
+def _unlimited(f, x):
+    """``f(x)`` without Python's limit on decimal conversions (3.11+)."""
+    get = getattr(sys, "get_int_max_str_digits", None)
+    if get is None:
+        return f(x)
+    old = get()
+    sys.set_int_max_str_digits(0)
+    try:
+        return f(x)
+    finally:
+        sys.set_int_max_str_digits(old)
 
 
 def _text_nat(s: str) -> int:
@@ -94,7 +109,7 @@ def _unit(src: str, i: int):
     c = src[i]
     if _digit(c):
         j = _skip_while(src, _digit, i)
-        return ("num", int(src[i:j])), j
+        return ("num", _unlimited(int, src[i:j])), j
     if _word(c):
         j = _skip_while(src, _word, i)
         return ("word", src[i:j]), j
@@ -167,49 +182,90 @@ def _show_natural(n: int) -> str:
     bs = n.to_bytes((n.bit_length() + 7) // 8, "little")
     if bs and all(32 <= b <= 126 and b != 34 for b in bs):
         return '"' + bs.decode("latin-1") + '"'
-    return str(n)
+    return _unlimited(str, n)
 
 
 def _wrap(s: str) -> str:
     return "(" + s + ")" if s and _rune(s[0]) else s
 
 
-def show_value(x) -> str:
-    """A value on one line, as planchez's ``show-value`` prints it.  A node
-    that is its own ancestor is ``...``; a thunk is ``(..)``; an
+def _doc(x):
+    """A value as a document, as planchez's ``value-doc`` builds it:
+    ``("atom", s)``, ``("prefix", r, d)`` or ``("group", open, ds, close)``.
+    A node that is its own ancestor is ``...``; a thunk is ``(..)``; an
     unevaluated memo is ``&(..)``; a hole is ``?``."""
     path: list[int] = []
 
-    def doc(x) -> str:
+    def doc(x):
         x = core.deref(x)
         if type(x) is int:
-            return _show_natural(x)
+            return ("atom", _show_natural(x))
         if id(x) in path:
-            return "..."
+            return ("atom", "...")
         k = x.k
         if k == HOLE:
-            return "?"
+            return ("atom", "?")
         if k == MEMO:
-            return "&(..)"
+            return ("prefix", "&", ("atom", "(..)"))
         if k == THK:
-            return "(..)"
+            return ("atom", "(..)")
         path.append(id(x))
         try:
             if k == LAW:
-                return "{" + " ".join(doc(y) for y in (x.x, x.y, x.z)) + "}"
+                return ("group", "{", [doc(y) for y in (x.x, x.y, x.z)], "}")
             if k == PIN:
-                return "#" + _wrap(doc(x.x))
+                return ("prefix", "#", doc(x.x))
             if k == CLO:
-                args = " ".join(doc(a) for a in x.y)
+                args = [doc(a) for a in x.y]
                 h = core.deref(x.x)
                 if h == 0:
-                    return "[" + args + "]"
-                return _wrap(doc(h)) + "[" + args + "]"
-            return "?"
+                    return ("group", "[", args, "]")
+                return ("group", _wrap(_flat(doc(h))) + "[", args, "]")
+            return ("atom", "?")
         finally:
             path.pop()
 
-    return doc(x)
+    return core._guard(doc, x)
+
+
+def _flat(d) -> str:
+    if d[0] == "atom":
+        return d[1]
+    if d[0] == "prefix":
+        return d[1] + _wrap(_flat(d[2]))
+    return d[1] + " ".join(_flat(e) for e in d[2]) + d[3]
+
+
+def _layout(base0, d, col: int) -> str:
+    """The document laid out from a column, breaking groups that don't fit
+    in 80 columns: each item on its own line, four in from the base."""
+    f = _flat(d)
+    base = col if base0 is None else base0
+    if col + len(f) <= 80 or d[0] == "atom":
+        return f
+    if d[0] == "prefix":
+        r, d2 = d[1], d[2]
+        inner = _layout(base, d2, col + len(r))
+        if inner and _rune(inner[0]):
+            return r + _layout(base, ("group", "(", [d2], ")"), col + len(r))
+        return r + inner
+    if not d[2]:
+        return f
+    pad = " " * (base + 4)
+    out = d[1]
+    for e in d[2]:
+        out += "\n" + pad + _layout(None, e, base + 4)
+    return out + d[3]
+
+
+def show_value(x) -> str:
+    """A value on one line, as planchez's ``show-value`` prints it."""
+    return _flat(_doc(x))
+
+
+def pretty_value(x, col: int = 0) -> str:
+    """A value laid out from a column, as planchez's ``pretty-value``."""
+    return _layout(None, _doc(x), col)
 
 
 # ---------------------------------------------------------------------------
@@ -286,23 +342,41 @@ def _lower(w: str) -> bool:
     return not _upper(w) and w != "_"
 
 
+def _one_pin(args):
+    if len(args) == 1:
+        p = core.deref(core._eval(args[0]))
+        if type(p) is Node and p.k == PIN:
+            return p
+    raise PlanCrash("expected one pin")
+
+
 def _call_rule(rule: str, args):
+    from . import seed as _seed
     if rule == "E" and len(args) == 1:
         return core._eval(args[0])
     if rule == "F" and len(args) == 1:
         return core._norm(args[0])
+    if rule == "SEED":
+        return int.from_bytes(_seed.seed(_one_pin(args)), "little")
+    if rule == "PINHASH":
+        return int.from_bytes(_seed.pin_hash(_one_pin(args)), "little")
+    if rule == "UNSEED" and len(args) == 1:
+        n = core.nat(core._eval(args[0]))
+        return _seed.unseed([], n.to_bytes((n.bit_length() + 7) // 8, "little"))
     raise BadSyntax("no rule " + rule)
 
 
-def _outcome(rule: str, args) -> str:
+def _outcome(rule: str, args) -> tuple[str, str]:
+    """The result, flat for comparing and laid out for display."""
     try:
-        return show_value(core._guard(_call_rule, rule, args))
+        v = core._guard(_call_rule, rule, args)
+        return show_value(v), pretty_value(v, 4)
     except PlanCrash:
-        return "CRASH[]"
+        return "CRASH[]", "CRASH[]"
     except PlanDiverge:
-        return "DIVERGE[]"
+        return "DIVERGE[]", "DIVERGE[]"
     except PlanTooDeep:
-        return "TOODEEP[]"
+        return "TOODEEP[]", "TOODEEP[]"
 
 
 def _expected(defs, us) -> str:
@@ -345,17 +419,17 @@ def run_text(text: str) -> ProgramResult:
             args = [_value(defs, i) for i in us[1][2]]
             rest = us[2:]
             if not rest:
-                lines.append(src + "\n  = " + _outcome(rule, args))
+                lines.append(src + "\n  = " + _outcome(rule, args)[1])
                 continue
             if rest[0] != ("rune", "==>"):
                 raise BadSyntax("expected ==>")
-            got = _outcome(rule, args)
+            got, display = _outcome(rule, args)
             want = _expected(defs, rest[1:])
             if got == want:
                 lines.append("ok    " + src)
                 ok += 1
             else:
-                line = "FAIL  " + src + "\n  got " + got
+                line = "FAIL  " + src + "\n  got " + display
                 lines.append(line)
                 failures.append(line)
                 bad += 1

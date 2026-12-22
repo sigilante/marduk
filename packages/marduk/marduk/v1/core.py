@@ -13,7 +13,8 @@ mutable cell, because the spec's ``set`` and ``alias`` overwrite nodes in
 place.  The kinds are:
 
 * ``LAW``  — ``Law a m b``: ``x`` = a, ``y`` = m, ``z`` = b.
-* ``PIN``  — ``Pin x``: ``x`` = contents.
+* ``PIN``  — ``Pin x``: ``x`` = contents; ``z`` = its seed hash once
+  :mod:`marduk.v1.seed` has computed it.
 * ``CLO``  — closure ``f[x1 .. xk]``: ``x`` = head, ``y`` = tuple of args.
 * ``THK``  — ``Thk f x``, a binary application by name.
 * ``MEMO`` — ``Memo x``, the expression ``x`` by need.
