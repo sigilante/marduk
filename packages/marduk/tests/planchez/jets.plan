@@ -1,0 +1,113 @@
+' Jets against their laws. These are naive stand-ins for the library's
+' laws, in the current notation: correct but slow, with the names and
+' arities that the jet table matches. Like the jets, each binary law
+' evaluates both arguments, left then right, casts them to naturals, then
+' loops; Equal normalises both, left then right, then compares. Run with
+' jets and without (--no-jets), and with planspec, the results are the same.
+
+inc={1 "inc" 2[3]}
+elim={7 "elim" 2[4]}
+force={1 "force" 2[2]}
+id={1 "id" 1}
+k={2 "k" 1}
+ktwo={3 "ktwo" 1}
+kthree={4 "kthree" 1}
+
+' seq x r: evaluate x, then give r. elim evaluates x; every branch gives r
+seq={2 "seq" [elim [0] [k 2] [kthree 2] [ktwo 2] 2 [k 2] 1]}
+seqTwo={3 "seqTwo" [seq 1 [seq 2 3]]}
+
+' nat x: x if it is a natural, and 0 otherwise
+nat={1 "nat" [elim [0] [k [0]] [kthree [0]] [ktwo [0]] [0] inc 1]}
+
+' cond c t e: e if c is 0, and t otherwise
+cond={3 "cond" [elim [0] [0] [0] [0] 3 [k 2] 1]}
+and={2 "and" [elim [0] [0] [0] [0] [0] [k 2] 1]}
+dec={1 "dec" [elim [0] [0] [0] [0] [0] id 1]}
+
+' The loops, on naturals
+addk={3 "addk" [inc [1 3 2]]}
+addN={2 "addN" [elim [0] [0] [0] [0] 2 [addk 0 2] 1]}
+subk={3 "subk" [dec [1 2 3]]}
+subN={2 "subN" [elim [0] [0] [0] [0] 1 [subk 0 1] 2]}
+mulk={3 "mulk" [addN 2 [1 3 2]]}
+mulN={2 "mulN" [elim [0] [0] [0] [0] [0] [mulk 0 2] 1]}
+divk={4 "divk" [cond [subN [inc 2] 3] [inc [1 [subN 2 3] 3]] [0]]}
+divN={2 "divN" [elim [0] [0] [0] [0] [0] [divk 0 1 2] 2]}
+
+' Structural equality of normal values: eqv takes x apart with elim, and
+' each branch takes y apart the same way
+eqP={3 "eqP" [elim [0] [1 3] [kthree [0]] [ktwo [0]] [0] [k [0]] 2]}
+eqLaw={7 "eqLaw" [and [1 2 5] [and [1 3 6] [1 4 7]]]}
+eqL={5 "eqL" [elim [0] [k [0]] [eqLaw 1 3 4 5] [ktwo [0]] [0] [k [0]] 2]}
+eqApp={5 "eqApp" [and [1 2 4] [1 3 5]]}
+eqA={4 "eqA" [elim [0] [k [0]] [kthree [0]] [eqApp 1 3 4] [0] [k [0]] 2]}
+isZero={1 "isZero" [elim [0] [k [0]] [kthree [0]] [ktwo [0]] [1] [k [0]] 1]}
+eqM={3 "eqM" [elim [0] [k [0]] [kthree [0]] [ktwo [0]] [0] [1 3] 2]}
+eqv={2 "eqv" [elim [0] [eqP 0 2] [eqL 0 2] [eqA 0 2] [isZero 2] [eqM 0 2] 1]}
+
+' The laws, pinned, which is when a runtime matches them
+add=(#{2 "Add" [seqTwo 1 2 [addN [nat 1] [nat 2]]]})
+sub=(#{2 "Sub" [seqTwo 1 2 [subN [nat 1] [nat 2]]]})
+mul=(#{2 "Mul" [seqTwo 1 2 [mulN [nat 1] [nat 2]]]})
+div=(#{2 "Div" [seqTwo 1 2 [divN [nat 1] [nat 2]]]})
+eq=(#{2 "Equal" [seq [force 1] [seq [force 2] [eqv 1 2]]]})
+
+' Arithmetic
+E[(add 3 4)]==>7
+E[(add 0 0)]==>0
+E[(add (add 1 2) (inc 3))]==>7
+E[(sub 9 4)]==>5
+E[(sub 4 9)]==>0
+E[(sub 4 4)]==>0
+E[(mul 6 7)]==>42
+E[(mul 0 7)]==>0
+E[(mul 7 0)]==>0
+E[(div 7 2)]==>3
+E[(div 2 7)]==>0
+E[(div 6 3)]==>2
+E[(div 7 0)]==>0
+E[(div 0 7)]==>0
+
+' Anything that isn't a natural counts as 0
+E[(add 3 {1 0 1})]==>3
+E[(add [1 2] 5)]==>5
+E[(sub #9 2)]==>0
+E[(mul 3 k)]==>0
+E[(div k 3)]==>0
+
+' Both arguments are evaluated, left first, even when the result doesn't
+' need them
+E[(add ? 5)]==>CRASH[]
+E[(add 5 ?)]==>CRASH[]
+E[(mul 0 ?)]==>CRASH[]
+E[(div 5 ?)]==>CRASH[]
+
+' Known calls from compiled laws: the jets' arguments are evaluated in place
+twice={2 "twice" [add [add 1 2] [mul 1 2]]}
+E[(twice 3 4)]==>19
+E[({1 "f" [sub [div 1 [2]] [1]]} 9)]==>3
+E[({1 "g" [add 1]} 5)]==>add[5]
+E[({1 "h" [add 1 [2] [3]]} 5)]==>7[3]
+
+' Equality
+E[(eq 3 3)]==>1
+E[(eq 3 4)]==>0
+E[(eq 0 0)]==>1
+E[(eq 0 1)]==>0
+E[(eq [1 2] [1 2])]==>1
+E[(eq [1 2] [1 3])]==>0
+E[(eq [1 2] [1 2 3])]==>0
+E[(eq [1 2 3] [1 2])]==>0
+E[(eq [1 (inc 1)] [1 2])]==>1
+E[(eq {1 0 1} {1 0 1})]==>1
+E[(eq {1 0 1} {1 0 2})]==>0
+E[(eq #5 #5)]==>1
+E[(eq #5 5)]==>0
+E[(eq #[1 #2] #[1 #2])]==>1
+E[(eq k[1] k[1])]==>1
+E[(eq k[1] k[2])]==>0
+E[(eq k[1] 7[1])]==>0
+E[(eq ? 5)]==>CRASH[]
+E[(eq 5 ?)]==>CRASH[]
+E[(eq [1 ?] 5)]==>CRASH[]

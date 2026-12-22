@@ -155,9 +155,10 @@ class TestMemoAndHole:
         with pytest.raises(PlanCrash):
             apply(f, [0])
 
-    def test_let_bound_to_itself_diverges(self):
+    def test_let_bound_to_itself_crashes(self):
+        # planspec: E[({1 "loop" 1[2 2]} 0)]==>CRASH[]
         f = law(1, 0, lets(2, 2))
-        with pytest.raises(PlanDiverge):
+        with pytest.raises(PlanCrash):
             apply(f, [0])
 
 

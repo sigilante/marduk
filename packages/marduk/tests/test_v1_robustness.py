@@ -123,8 +123,9 @@ def test_by_need_may_crash_where_the_rules_never_finish():
 
 def test_let_aliases(both):
     assert apply(law(1, 0, lets(3, q(5), 2)), [0]) == 5     # a = b; b = 5
-    with pytest.raises(PlanDiverge):
+    with pytest.raises(PlanCrash):
         apply(law(1, 0, lets(3, 2, 2)), [0])                # a = b; b = a
+    assert apply(law(1, 0, lets(3, 2, 1)), [7]) == 7        # unused, no harm
 
 
 def test_pinned_head_is_variable_zero(both):
@@ -177,15 +178,17 @@ def test_negative_naturals_are_rejected():
 def outcome(p, args):
     try:
         return ("value", deref(norm(apply(p, args))))
-    except PlanCrash:
-        return ("crash",)
+    except PlanCrash as e:
+        # Whether it was the hole that crashed, so the "hole" and "crash"
+        # arguments still show the order they were evaluated in.
+        return ("crash", "hole" if "hole" in str(e) else "other")
     except PlanDiverge:
         return ("diverge",)
 
 
 def arguments():
     crash = law(1, 0, data(3, 0))
-    loop = law(1, 0, lets(2, 2))
+    alias_loop = law(1, 0, lets(2, 2))  # a hole: crashes when forced
     two = law(2, 0, 1)
     return {
         "0": lambda: 0, "1": lambda: 1, "5": lambda: 5,
@@ -193,7 +196,7 @@ def arguments():
         "closure": lambda: data(4, 7, 8), "partial": lambda: apply(two, [1]),
         "thunk": lambda: Node(THK, INC, 2),
         "crash": lambda: Node(THK, crash, 0),
-        "diverge": lambda: Node(THK, loop, 0),
+        "hole": lambda: Node(THK, alias_loop, 0),
     }
 
 

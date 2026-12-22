@@ -35,9 +35,11 @@ Spec ambiguities, and the reading taken here
   it is already normalising.  An unmemoized cyclic let evaluated by name
   is not a cycle in memory: it unfolds into fresh nodes without end, and
   stops with :class:`PlanTooDeep` at the depth limit instead.
-* A let slot bound to itself (``a = a``, or ``a = b; b = a``) is an
-  indirection to itself, which the spec leaves undefined.  Forcing it
-  raises :class:`PlanDiverge`.
+* A let slot bound to itself (``a = a``, or ``a = b; b = a``) would be an
+  indirection to itself.  It stays a hole, so forcing it crashes, and a
+  binding that is never used does no harm.  This is what ``planspec``
+  gives for the spec's own test program (``E[({1 "loop" 1[2 2]} 0)]``),
+  and what planchez does.
 
 Outcomes
 --------
@@ -136,17 +138,13 @@ def deref(v: Value) -> Value:
     return v
 
 
-_SELF_LOOP = object()
-
-
 def _alias(o: Node, target: Value) -> None:
     """``alias o target``: make ``o`` an indirection to ``target``."""
     target = deref(target)
     if target is o:
-        # A let binding that is exactly its own variable: the spec makes
-        # an indirection to itself, which evaluation never leaves.  Keep
-        # the hole and mark it, so forcing it raises PlanDiverge.
-        o.z = _SELF_LOOP
+        # A let binding that is exactly its own variable, directly or
+        # through a chain of aliases.  It stays a hole, which crashes when
+        # forced, as planspec gives.
         return
     o.k, o.x, o.y, o.z = IND, target, None, None
 
@@ -342,8 +340,6 @@ def _eval(x: Value) -> Value:
             x = v
             break
         if k == HOLE:
-            if x.z is _SELF_LOOP:
-                raise PlanDiverge("eval: indirection to itself")
             raise PlanCrash("eval: hole")
         break
     for t in chain:
