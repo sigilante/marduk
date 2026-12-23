@@ -33,7 +33,7 @@ from .runtime import (
     set_jets, jets_enabled,
 )
 
-__version__ = "0.0.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "Val",
